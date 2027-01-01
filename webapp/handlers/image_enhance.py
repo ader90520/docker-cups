@@ -34,7 +34,123 @@ def _exceeds_pixel_limit(source):
         return False
 
 
-def detect_and_crop_paper_content(img, border=12):
+def _order_quad(pts):
+    pts = np.array(pts, dtype=np.float32).reshape(4, 2)
+    s = pts.sum(axis=1)
+    d = np.diff(pts, axis=1).ravel()
+    return np.array([pts[np.argmin(s)], pts[np.argmin(d)],
+                     pts[np.argmax(s)], pts[np.argmax(d)]], dtype=np.float32)
+
+
+def _quad_from_contour(contour, frame_area):
+    ratio = cv2.contourArea(contour) / float(frame_area)
+    if ratio < 0.30 or ratio > 0.97:
+        return None
+    peri = cv2.arcLength(contour, True)
+    for eps in (0.02, 0.03, 0.015, 0.04, 0.05):
+        approx = cv2.approxPolyDP(contour, eps * peri, True)
+        if len(approx) == 4:
+            quad = _order_quad(approx.reshape(4, 2).astype(np.float32))
+            if cv2.isContourConvex(quad.astype(np.int32)):
+                return quad
+    hull = cv2.convexHull(contour)
+    peri = cv2.arcLength(hull, True)
+    for eps in (0.02, 0.03, 0.04, 0.05, 0.06):
+        approx = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(approx) == 4:
+            quad = _order_quad(approx.reshape(4, 2).astype(np.float32))
+            if cv2.isContourConvex(quad.astype(np.int32)):
+                return quad
+    return None
+
+
+def _find_paper_quad(img):
+    """找纸张四角（原图坐标），找不到返回 None。
+
+    主策略 GrabCut 分割：花布/桌面与纸面颜色模型不同，能把亮花布和纸分开，
+    这是旧亮度投影做不到的。干净扫描图（纸面占满画面）直接跳过，避免裁坏；
+    GrabCut 失败再试低饱和亮区轮廓，最后由调用方回退投影切边。
+    """
+    h, w = img.shape[:2]
+    scale = 560.0 / max(h, w)
+    small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    sh, sw = small.shape[:2]
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    bright_clean = np.mean((hsv[:, :, 2] > 200) & (hsv[:, :, 1] < 30))
+    if bright_clean > 0.80:
+        return None
+
+    try:
+        mask = np.full((sh, sw), cv2.GC_PR_BGD, np.uint8)
+        mask[int(sh * 0.06):int(sh * 0.94), int(sw * 0.06):int(sw * 0.94)] = cv2.GC_PR_FGD
+        mask[int(sh * 0.30):int(sh * 0.70), int(sw * 0.30):int(sw * 0.70)] = cv2.GC_FGD
+        mask[:3, :] = cv2.GC_BGD
+        mask[-3:, :] = cv2.GC_BGD
+        mask[:, :3] = cv2.GC_BGD
+        mask[:, -3:] = cv2.GC_BGD
+        bgd = np.zeros((1, 65), np.float64)
+        fgd = np.zeros((1, 65), np.float64)
+        cv2.grabCut(small, mask, None, bgd, fgd, 4, cv2.GC_INIT_WITH_MASK)
+        seg = np.where((mask == cv2.GC_BGD) | (mask == cv2.GC_PR_BGD), 0, 255).astype(np.uint8)
+        seg = cv2.morphologyEx(seg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8), iterations=2)
+        contours, _ = cv2.findContours(seg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            quad = _quad_from_contour(max(contours, key=cv2.contourArea), sw * sh)
+            if quad is not None:
+                return quad / scale
+    except Exception:
+        pass
+
+    # 兜底：低饱和亮区（纸面）最大轮廓，须与外部有明显饱和度/亮度差才采信
+    try:
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        for s_max, v_min in ((45, 100), (35, 120)):
+            m = cv2.inRange(hsv, np.array([0, 0, v_min]), np.array([180, s_max, 255]))
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+            contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            quad = _quad_from_contour(max(contours, key=cv2.contourArea), sw * sh)
+            if quad is None:
+                continue
+            inside = np.zeros((sh, sw), np.uint8)
+            cv2.fillPoly(inside, [quad.astype(np.int32)], 255)
+            inside_er = cv2.erode(inside, np.ones((15, 15), np.uint8))
+            outside = cv2.bitwise_not(cv2.dilate(inside, np.ones((15, 15), np.uint8)))
+            if cv2.countNonZero(inside_er) < 500 or cv2.countNonZero(outside) < 200:
+                continue
+            vin = gray[inside_er > 0].mean()
+            vout = gray[outside > 0].mean()
+            sin = hsv[:, :, 1][inside_er > 0].mean()
+            sout = hsv[:, :, 1][outside > 0].mean()
+            if vin > vout + 25 or sout > sin + 8:
+                return quad / scale
+    except Exception:
+        pass
+    return None
+
+
+def _warp_paper(img, quad, border):
+    """四点透视拉正；四角向内收 1.2% 去掉纸边阴影/背景残条，再补白边。"""
+    center = quad.mean(axis=0)
+    quad = quad + (center - quad) * 0.012
+    tl, tr, br, bl = quad
+    out_w = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
+    out_h = int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl)))
+    if out_w < 50 or out_h < 50:
+        return None
+    dst = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], np.float32)
+    matrix = cv2.getPerspectiveTransform(quad, dst)
+    warped = cv2.warpPerspective(img, matrix, (out_w, out_h),
+                                  flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    # 再裁掉一圈纸边阴影带，避免渲染出灰色暗角框（正文边距远大于此）
+    mx = max(2, int(out_w * 0.006))
+    my = max(2, int(out_h * 0.006))
+    # 白边由调用方在渲染后补：先补白边再渲染会在纸边形成灰色暗角框
+    return warped[my:out_h - my, mx:out_w - mx]
+
+
+def _projection_crop(img, border=12):
     """基于亮度投影精准切除多余桌面与边缘杂质，border 为四周补的白边宽度（px）"""
     if img is None:
         return img
@@ -87,8 +203,22 @@ def detect_and_crop_paper_content(img, border=12):
     x1 = min(w - 10, x1 + 4)
     x2 = max(x1 + 10, x2 - 4)
 
-    cropped = img[y1:y2, x1:x2]
-    return cv2.copyMakeBorder(cropped, border, border, border, border, cv2.BORDER_CONSTANT, value=[255, 255, 255])
+    return img[y1:y2, x1:x2]  # 白边由调用方渲染后补，理由同 _warp_paper
+
+
+def detect_and_crop_paper_content(img, border=12):
+    """切除纸外背景并拉正：先找纸张四角做透视变换，找不到回退亮度投影切边。"""
+    if img is None:
+        return img
+    try:
+        quad = _find_paper_quad(img)
+        if quad is not None:
+            warped = _warp_paper(img, quad, border)
+            if warped is not None:
+                return warped
+    except Exception:
+        pass
+    return _projection_crop(img, border=border)
 
 
 def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
@@ -122,39 +252,42 @@ def render_vector_like_document(img, is_color=False, density="dark"):
     """
     h, w = img.shape[:2]
 
-    # 1. 双尺度平滑光照估计
-    tiny_scale = 320.0 / max(h, w)
-    tiny_img = cv2.resize(img, (int(w * tiny_scale), int(h * tiny_scale)), interpolation=cv2.INTER_NEAREST)
-    bg_tiny = cv2.GaussianBlur(tiny_img, (0, 0), sigmaX=8, sigmaY=8)
-    bg = cv2.resize(bg_tiny, (w, h), interpolation=cv2.INTER_LINEAR)
+    # 1. 光照估计：缩略图上大核闭运算抹掉深色文字，只剩纸面亮度场。
+    #    旧版高斯模糊会把文字行带进背景，归一化后浅笔画被一起漂白发虚。
+    ds = 240.0 / max(h, w)
+    small = cv2.resize(img, (int(w * ds), int(h * ds)), interpolation=cv2.INTER_AREA)
+    k = max(5, int(max(small.shape[:2]) / 12) | 1)
+    bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE,
+                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    bg_small = cv2.GaussianBlur(bg_small, (0, 0), 3)
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
 
     # 2. 照度归一消除纸张泛黄与阴影
-    norm = cv2.divide(img, bg, scale=255)
+    norm = cv2.divide(img, np.maximum(bg, 1), scale=255)
 
     if not is_color:
-        gray = np.min(norm, axis=2)
+        gray = np.min(norm, axis=2).astype(np.float32)
 
-        # 3. 针对原图发虚断线进行方向性桥接发实
-        healed_gray = heal_broken_strokes_and_sharpen(gray, density=density).astype(np.float32)
-
-        # 4. 档位阶调控制（拉黑浅灰字骨，推平白底，保持字体苗条）
+        # 3. 软自适应二值化：笔画只要比周围纸面暗就保留，
+        #    光线不匀/反光处浅笔画不被全局阈值吃掉；密度档位调增益与门槛。
+        block = max(31, int(max(h, w) / 28) | 1)
+        local = cv2.blur(gray, (block, block))
+        diff = local - gray
         if density == "ultra":
-            bp = 50.0   # 强力压黑浅灰断字
-            wp = 195.0  # 推平透背
-            gamma = 0.78
+            gain, off = 5.5, 4.0
         elif density == "normal":
-            bp = 20.0
-            wp = 215.0
-            gamma = 1.00
+            gain, off = 3.2, 9.0
         else:  # dark (推荐)
-            bp = 35.0
-            wp = 205.0
-            gamma = 0.88
+            gain, off = 4.2, 6.0
+        ink = np.clip((diff - off) * gain, 0, 255)
+        # 大面积实黑区局部均值也暗，补一条全局暗度通道
+        glob = np.clip((230.0 - gray) * 1.8, 0, 255)
+        ink = np.maximum(ink, glob * (gray < 150))
+        result = (255.0 - ink).astype(np.uint8)
 
-        stretched = np.clip((healed_gray - bp) / (wp - bp), 0.0, 1.0)
-        v_out = np.power(stretched, gamma) * 255.0
-        result = np.clip(v_out, 0, 255).astype(np.uint8)
-        result[result >= 235] = 255
+        # 4. 断笔桥接发实（沿用原方向性闭运算）
+        result = heal_broken_strokes_and_sharpen(result, density=density)
+        result[result >= 242] = 255
 
         return cv2.cvtColor(result, cv2.COLOR_GRAY2BGR)
     else:
@@ -197,6 +330,8 @@ def enhance_camscanner_precise(raw_bytes, color_mode="monochrome", density="dark
         result = render_vector_like_document(img, is_color=is_color, density=density)
         if result is None:
             result = img
+        result = cv2.copyMakeBorder(result, 12, 12, 12, 12,
+                                    cv2.BORDER_CONSTANT, value=[255, 255, 255])
 
         _, enc = cv2.imencode(".jpg", result, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         return enc.tobytes()
@@ -228,6 +363,8 @@ def process_image_fast_enhance(in_path, out_path, color_mode="monochrome", densi
 
         is_color = (str(color_mode).strip().lower() == "color")
         result = render_vector_like_document(img, is_color=is_color, density=density)
+        result = cv2.copyMakeBorder(result, 16, 16, 16, 16,
+                                    cv2.BORDER_CONSTANT, value=[255, 255, 255])
 
         # 3. 无损 PNG 交付 CUPS（扩展名决定实际编码，与原行为一致）
         cv2.imwrite(out_path, result)
