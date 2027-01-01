@@ -17,6 +17,47 @@ function setPreviewEmpty(containerId, empty) {
     if (box) box.classList.toggle("is-empty", !!empty);
 }
 
+// 上传上限 100MB：超限要明确提示，不能误报成网络异常
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+function oversizeError(totalBytes) {
+    const mb = (totalBytes / 1024 / 1024).toFixed(1);
+    const err = new Error(`❌ 文件总大小 ${mb}MB，超过 100MB 上限，请删减或压缩后再提交`);
+    err.isOversize = true;
+    return err;
+}
+function checkUploadSize(files, alertBox) {
+    const total = Array.from(files || []).reduce((sum, f) => sum + (f.size || 0), 0);
+    if (total > MAX_UPLOAD_BYTES) {
+        const err = oversizeError(total);
+        if (alertBox) setColoredText(alertBox, err.message, "#ef4444");
+        logToConsole(err.message, "error");
+        return false;
+    }
+    return true;
+}
+async function parseJsonResponse(resp) {
+    if (resp.status === 413) {
+        const err = new Error("❌ 文件总大小超过 100MB 上限，服务器已拒绝（413），请删减或压缩后再提交");
+        err.isOversize = true;
+        throw err;
+    }
+    return resp.json();
+}
+function uploadErrorText(err) {
+    return err && err.isOversize ? err.message : `网络异常: ${err.message}`;
+}
+// 把 value 设为 select 当前值；选项里没有就补一个同名选项，避免已保存值被静默丢掉
+function ensureSelectValue(select, value) {
+    if (!select || !value) return;
+    if (!Array.from(select.options).some(o => o.value === value)) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.text = value;
+        select.appendChild(opt);
+    }
+    select.value = value;
+}
+
 function logToConsole(msg, level = "info") {
     const consoleBox = document.getElementById("ai-diag-console");
     if (!consoleBox) return;
@@ -221,6 +262,9 @@ window.EnhanceEngine = {
     },
 
     renderMultiImagesGrid: function() {
+        const tip = document.getElementById("viewport-empty-tip");
+        if (tip) tip.style.display = "none";
+        setPreviewEmpty("print-preview-container", false);
         const imgs = PrintManager.loadedImages;
         const canvas = this.canvas;
         const ctx = this.ctx;
@@ -271,6 +315,9 @@ window.EnhanceEngine = {
 
     renderPdfPage: function() {
         if (!this.pdfDoc) return;
+        const tip = document.getElementById("viewport-empty-tip");
+        if (tip) tip.style.display = "none";
+        setPreviewEmpty("print-preview-container", false);
         this.pdfDoc.getPage(this.currentPage).then(page => {
             const viewportDef = page.getViewport({ scale: 1.5 });
             const canvas = this.canvas;
@@ -415,6 +462,7 @@ window.PrintManager = {
     },
 
     fetchEnhancedImage: async function(file, mode) {
+        if (file.size > MAX_UPLOAD_BYTES) throw oversizeError(file.size);
         const fd = new FormData();
         fd.append("file", file);
         fd.append("color_mode", mode);
@@ -422,6 +470,7 @@ window.PrintManager = {
         fd.append("density", density);
 
         const resp = await fetch("/api/preview/enhance?t=" + Date.now(), { method: "POST", body: fd });
+        if (resp.status === 413) throw oversizeError(file.size);
         if (!resp.ok) throw new Error("处理错误: " + resp.status);
         const blob = await resp.blob();
         return new Promise((resolve, reject) => {
@@ -515,18 +564,28 @@ window.PrintManager = {
         if (!box) return;
         if (this.selectedFiles.length === 0) {
             box.style.display = "none";
-            box.innerHTML = "";
+            box.textContent = "";
             return;
         }
         box.style.display = "flex";
-        box.innerHTML = this.selectedFiles.map((f, i) => `
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:5px 8px; background:${i === this.currentActiveIndex ? '#eff6ff' : '#f8fafc'}; border:1px solid ${i === this.currentActiveIndex ? '#3b82f6' : '#e2e8f0'}; border-radius:4px; font-size:11px; cursor:pointer;" onclick="PrintManager.loadSelectedFile(${i})">
-                <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; font-weight:${i === this.currentActiveIndex ? '700' : '400'}; color:${i === this.currentActiveIndex ? '#1d4ed8' : '#334155'};">
-                    ${i === this.currentActiveIndex ? '👉 ' : ''}📄 [${i + 1}] ${f.name}
-                </div>
-                <button type="button" style="background:none; border:none; color:#ef4444; font-weight:700; cursor:pointer; padding:0 4px;" onclick="event.stopPropagation(); PrintManager.removeFile(${i})">×</button>
-            </div>
-        `).join('');
+        box.textContent = "";
+        this.selectedFiles.forEach((f, i) => {
+            const active = i === this.currentActiveIndex;
+            const row = document.createElement("div");
+            row.style.cssText = `display:flex; justify-content:space-between; align-items:center; padding:5px 8px; background:${active ? '#eff6ff' : '#f8fafc'}; border:1px solid ${active ? '#3b82f6' : '#e2e8f0'}; border-radius:4px; font-size:11px; cursor:pointer;`;
+            row.addEventListener("click", () => PrintManager.loadSelectedFile(i));
+            const label = document.createElement("div");
+            label.style.cssText = `overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; font-weight:${active ? '700' : '400'}; color:${active ? '#1d4ed8' : '#334155'};`;
+            label.textContent = `${active ? '👉 ' : ''}📄 [${i + 1}] ${f.name}`;
+            const del = document.createElement("button");
+            del.type = "button";
+            del.style.cssText = "background:none; border:none; color:#ef4444; font-weight:700; cursor:pointer; padding:0 4px;";
+            del.textContent = "×";
+            del.addEventListener("click", (e) => { e.stopPropagation(); PrintManager.removeFile(i); });
+            row.appendChild(label);
+            row.appendChild(del);
+            box.appendChild(row);
+        });
     },
 
     removeFile: function(idx) {
@@ -566,7 +625,7 @@ window.PrintManager = {
         const btn = document.getElementById("btn-submit");
 
         if (!printer) {
-            alertBox.innerHTML = '<span style="color:#ef4444;">未选择可用打印机</span>';
+            setColoredText(alertBox, "未选择可用打印机", "#ef4444");
             return;
         }
 
@@ -580,20 +639,32 @@ window.PrintManager = {
         const rotation = EnhanceEngine.rotationDeg;
 
         if (this.currentSubTab === "idcard") {
+            // 正反面任一缺失直接拦截，不生成排版图、不发请求
+            for (let i = 0; i < IdCardManager.persons.length; i++) {
+                const person = IdCardManager.persons[i];
+                if (!person.front || !person.back) {
+                    const missing = !person.front && !person.back ? "正面和反面" : (!person.front ? "正面（人像面）" : "反面（国徽面）");
+                    setColoredText(alertBox, `❌ 第 ${i + 1} 人身份证${missing}照片未上传，请补齐正面和反面后再提交`, "#ef4444");
+                    return;
+                }
+            }
             const blob = await IdCardManager.getMergedBlob();
             if (!blob) {
-                alertBox.innerHTML = '<span style="color:#ef4444;">身份证照片尚未排版完整</span>';
+                setColoredText(alertBox, "身份证照片尚未排版完整", "#ef4444");
                 return;
             }
+            if (!checkUploadSize([blob], alertBox)) return;
             const fd = new FormData();
             fd.append("printer", printer);
             fd.append("copies", copies);
+            fd.append("color_mode", this.colorMode);
+            fd.append("media", media);
             fd.append("file", blob, "idcard_merged.jpg");
             btn.disabled = true;
             btn.innerText = "⏳ 正在出纸中...";
             try {
                 const resp = await fetch("/api/print", { method: "POST", body: fd });
-                const res = await resp.json();
+                const res = await parseJsonResponse(resp);
                 if (res.success) {
                     setColoredText(alertBox, `✔ ${res.msg}`, "#10b981");
                     logToConsole(`✔ 身份证下发成功: ${res.job || ''}`, "success");
@@ -602,7 +673,7 @@ window.PrintManager = {
                     setColoredText(alertBox, `❌ 失败: ${res.msg}`, "#ef4444");
                 }
             } catch (err) {
-                setColoredText(alertBox, `网络异常: ${err.message}`, "#ef4444");
+                setColoredText(alertBox, uploadErrorText(err), "#ef4444");
             } finally {
                 btn.disabled = false;
                 btn.innerText = "🖨️ 提交打印";
@@ -611,13 +682,16 @@ window.PrintManager = {
         }
 
         if (this.selectedFiles.length === 0) {
-            alertBox.innerHTML = '<span style="color:#ef4444;">请选取待打印文档或图片</span>';
+            setColoredText(alertBox, "请选取待打印文档或图片", "#ef4444");
             return;
         }
 
+        // 拼版是一次请求传全部文件，按总大小拦截；逐张打印在循环里按单文件拦截
+        if (isMultiMerge && this.selectedFiles.length > 1 && !checkUploadSize(this.selectedFiles, alertBox)) return;
+
         this.isPrinting = true;
         btn.disabled = true;
-        alertBox.innerHTML = "";
+        alertBox.textContent = "";
 
         if (isMultiMerge && this.selectedFiles.length > 1) {
             const total = this.selectedFiles.length;
@@ -638,7 +712,7 @@ window.PrintManager = {
 
             try {
                 const resp = await fetch("/api/print", { method: "POST", body: fd });
-                const res = await resp.json();
+                const res = await parseJsonResponse(resp);
                 if (res.success) {
                     setColoredText(alertBox, `✔ ${res.msg}`, "#10b981");
                     logToConsole(`✔ 拼版打印成功派发`, "success");
@@ -647,7 +721,7 @@ window.PrintManager = {
                     setColoredText(alertBox, `❌ 失败: ${res.msg}`, "#ef4444");
                 }
             } catch (err) {
-                setColoredText(alertBox, `网络异常: ${err.message}`, "#ef4444");
+                setColoredText(alertBox, uploadErrorText(err), "#ef4444");
             } finally {
                 this.isPrinting = false;
                 btn.disabled = false;
@@ -660,9 +734,16 @@ window.PrintManager = {
         const total = this.selectedFiles.length;
         let successCount = 0;
         let errorCount = 0;
+        let oversizeMsg = "";
 
         for (let i = 0; i < total; i++) {
             const currentFile = this.selectedFiles[0];
+            if (currentFile.size > MAX_UPLOAD_BYTES) {
+                oversizeMsg = oversizeError(currentFile.size).message;
+                errorCount++;
+                logToConsole(oversizeMsg, "error");
+                break;
+            }
             const currentDisplayIndex = i + 1;
 
             btn.innerText = `⏳ 正在打印 [${currentDisplayIndex}/${total}]...`;
@@ -683,7 +764,7 @@ window.PrintManager = {
 
             try {
                 const resp = await fetch("/api/print", { method: "POST", body: fd });
-                const res = await resp.json();
+                const res = await parseJsonResponse(resp);
                 if (res.success) {
                     successCount++;
                     logToConsole(`✔ 第 ${currentDisplayIndex} 张出纸成功: ${currentFile.name}`, "success");
@@ -695,6 +776,11 @@ window.PrintManager = {
                 }
             } catch (e) {
                 errorCount++;
+                if (e.isOversize) {
+                    oversizeMsg = e.message;
+                    logToConsole(e.message, "error");
+                    break;
+                }
                 logToConsole(`❌ 传输异常: ${e.message}`, "error");
                 this.removeFile(0);
             }
@@ -706,7 +792,9 @@ window.PrintManager = {
         btn.disabled = false;
         btn.innerText = "🖨️ 提交打印";
 
-        if (errorCount === 0) {
+        if (oversizeMsg) {
+            setColoredText(alertBox, oversizeMsg, "#ef4444");
+        } else if (errorCount === 0) {
             setColoredText(alertBox, `✔ 全部 ${successCount} 份文件已打印下发，任务列表已自动清空！`, "#10b981");
             logToConsole(`✔ 批量打印圆满完成！共 ${successCount} 张`, "success");
             this.clearFiles();
@@ -780,7 +868,7 @@ window.IdCardManager = {
     clearAll: function() {
         this.persons = [{ front: null, back: null }];
         const container = document.getElementById("idcard-person-container");
-        if (container) container.innerHTML = "";
+        if (container) container.textContent = "";
         ['front', 'back'].forEach(s => {
             const p = document.getElementById(`placeholder-${s}-0`);
             const prev = document.getElementById(`preview-${s}-0`);
@@ -897,14 +985,23 @@ window.IdCardManager = {
 // ==================== 4. 扫描硬件服务 ====================
 window.ScanService = {
     loadScanDevices: async function() {
+        const select = document.getElementById("scan-dev-select");
+        const showEmpty = () => {
+            if (!select) return;
+            select.textContent = "";
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.text = "未检测到扫描设备";
+            select.appendChild(opt);
+        };
         try {
             const resp = await fetch("/api/scan/devices");
             const res = await resp.json();
-            const select = document.getElementById("scan-dev-select");
-            select.innerHTML = "";
+            if (!select) return;
+            select.textContent = "";
             const devs = res.data?.devices || [];
             if (devs.length === 0) {
-                select.innerHTML = '<option value="">未检测到扫描设备</option>';
+                showEmpty();
                 return;
             }
             devs.forEach(d => {
@@ -914,7 +1011,7 @@ window.ScanService = {
                 select.appendChild(opt);
             });
         } catch (e) {
-            if (select) select.innerHTML = '<option value="">未检测到扫描设备</option>';
+            showEmpty();
             logToConsole(`获取扫描仪失败: ${e.message}`, "error");
         }
     },
@@ -930,18 +1027,47 @@ window.ScanService = {
                 listContainer.innerHTML = '<div style="font-size:11px; color:#94a3b8;">暂无扫描件历史</div>';
                 return;
             }
-            listContainer.innerHTML = files.map(f => `
-                <div style="background:#fff; border:1px solid #e2e8f0; border-radius:4px; padding:6px 8px; display:flex; justify-content:space-between; align-items:center; font-size:11px;">
-                    <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px;">
-                        <b>📄 ${f.filename}</b> <span style="color:#64748b;">(${f.size})</span>
-                    </div>
-                    <div style="display:flex; gap:4px; align-items:center;">
-                        <button type="button" class="nav-btn" style="border:1px solid #cbd5e1; padding:2px 6px;" onclick="ScanService.viewScan('${f.url}')">查看</button>
-                        <a href="${f.download_url}" class="nav-btn" style="border:1px solid #cbd5e1; padding:2px 6px; text-decoration:none;">下载</a>
-                        <button type="button" class="btn-text-danger" style="padding:2px 4px; font-weight:700;" onclick="ScanService.deleteScan('${f.filename}')" title="删除此条">×</button>
-                    </div>
-                </div>
-            `).join('');
+            listContainer.textContent = "";
+            files.forEach(f => {
+                const row = document.createElement("div");
+                row.style.cssText = "background:#fff; border:1px solid #e2e8f0; border-radius:4px; padding:6px 8px; display:flex; justify-content:space-between; align-items:center; font-size:11px;";
+                const label = document.createElement("div");
+                label.style.cssText = "overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px;";
+                const nameEl = document.createElement("b");
+                nameEl.textContent = `📄 ${f.filename}`;
+                const sizeEl = document.createElement("span");
+                sizeEl.style.color = "#64748b";
+                sizeEl.textContent = `(${f.size})`;
+                label.appendChild(nameEl);
+                label.appendChild(document.createTextNode(" "));
+                label.appendChild(sizeEl);
+                const actions = document.createElement("div");
+                actions.style.cssText = "display:flex; gap:4px; align-items:center;";
+                const viewBtn = document.createElement("button");
+                viewBtn.type = "button";
+                viewBtn.className = "nav-btn";
+                viewBtn.style.cssText = "border:1px solid #cbd5e1; padding:2px 6px;";
+                viewBtn.textContent = "查看";
+                viewBtn.addEventListener("click", () => ScanService.viewScan(f.url));
+                const dl = document.createElement("a");
+                dl.href = (/^https?:\/\//.test(f.download_url || "") || (f.download_url || "").startsWith("/")) ? f.download_url : "#";
+                dl.className = "nav-btn";
+                dl.style.cssText = "border:1px solid #cbd5e1; padding:2px 6px; text-decoration:none;";
+                dl.textContent = "下载";
+                const delBtn = document.createElement("button");
+                delBtn.type = "button";
+                delBtn.className = "btn-text-danger";
+                delBtn.style.cssText = "padding:2px 4px; font-weight:700;";
+                delBtn.title = "删除此条";
+                delBtn.textContent = "×";
+                delBtn.addEventListener("click", () => ScanService.deleteScan(f.filename));
+                actions.appendChild(viewBtn);
+                actions.appendChild(dl);
+                actions.appendChild(delBtn);
+                row.appendChild(label);
+                row.appendChild(actions);
+                listContainer.appendChild(row);
+            });
         } catch (e) {
             logToConsole(`获取扫描存档失败: ${e.message}`, "error");
         }
@@ -1008,7 +1134,7 @@ window.ScanService = {
 
         btn.disabled = true;
         btn.innerText = "⏳ 正在物理扫描，请勿移动纸张...";
-        alertBox.innerHTML = "";
+        alertBox.textContent = "";
         logToConsole("下发硬件扫描指令...");
 
         const fd = new FormData();
@@ -1050,6 +1176,8 @@ window.DashboardService = {
             const cardList = document.getElementById("device-card-list");
 
             if (!select) return;
+            // 重建列表前先记下邮件默认打印机的当前选择（含已保存回填值），刷新不能把它冲掉
+            const mailPreserved = (mailSelect && mailSelect.value) || (window.MailService && window.MailService._savedDefaultPrinter) || "";
             select.innerHTML = "";
             if (mailSelect) mailSelect.innerHTML = "";
 
@@ -1058,7 +1186,10 @@ window.DashboardService = {
 
             if (printers.length === 0) {
                 select.innerHTML = '<option value="">无可用打印机</option>';
-                if (mailSelect) mailSelect.innerHTML = '<option value="">无可用设备</option>';
+                if (mailSelect) {
+                    if (mailPreserved) ensureSelectValue(mailSelect, mailPreserved);
+                    else mailSelect.innerHTML = '<option value="">无可用设备</option>';
+                }
                 if (statusTag) {
                     statusTag.className = "printer-status-badge badge-offline";
                     statusTag.innerText = "状态: 离线";
@@ -1081,10 +1212,11 @@ window.DashboardService = {
                     const optM = document.createElement("option");
                     optM.value = p.name;
                     optM.text = p.name;
-                    if (p.name === defaultPrinter || p.is_default) optM.selected = true;
+                    if (!mailPreserved && (p.name === defaultPrinter || p.is_default)) optM.selected = true;
                     mailSelect.appendChild(optM);
                 }
             });
+            if (mailSelect && mailPreserved) ensureSelectValue(mailSelect, mailPreserved);
 
             this._printers = printers;
             const selectedPrinter = printers.find(p => p.name === select.value) || printers[0];
@@ -1096,19 +1228,45 @@ window.DashboardService = {
             if (queueCount) queueCount.innerText = (res.data ? res.data.queue_count : res.queue_count) || "0";
 
             if (cardList) {
-                cardList.innerHTML = printers.map(p => `
-                    <div style="background:#fff; border:1px solid #e2e8f0; border-radius:6px; padding:8px 10px; display:flex; justify-content:space-between; align-items:center;">
-                        <div>
-                            <b>🖨️ ${p.name}</b> 
-                            <span style="font-size:11px; color:${p.has_error ? '#ef4444' : '#10b981'}; font-weight:600;">● ${p.status || '就绪'}</span>
-                            ${p.is_default ? '<span style="font-size:10px; background:#dbeafe; color:#1d4ed8; padding:1px 4px; border-radius:3px; margin-left:4px;">默认</span>' : ''}
-                        </div>
-                        <div style="display:flex; gap:6px;">
-                            <button type="button" class="nav-btn" style="border:1px solid #cbd5e1; padding:2px 8px; font-size:11px;" onclick="DashboardService.testPage('${p.name}')">测试页</button>
-                            <button type="button" class="nav-btn" style="border:1px solid #cbd5e1; padding:2px 8px; font-size:11px;" onclick="DashboardService.setDefault('${p.name}')">设为默认</button>
-                        </div>
-                    </div>
-                `).join('');
+                cardList.textContent = "";
+                printers.forEach(p => {
+                    const row = document.createElement("div");
+                    row.style.cssText = "background:#fff; border:1px solid #e2e8f0; border-radius:6px; padding:8px 10px; display:flex; justify-content:space-between; align-items:center;";
+                    const left = document.createElement("div");
+                    const nameEl = document.createElement("b");
+                    nameEl.textContent = `🖨️ ${p.name}`;
+                    const statusEl = document.createElement("span");
+                    statusEl.style.cssText = `font-size:11px; color:${p.has_error ? '#ef4444' : '#10b981'}; font-weight:600;`;
+                    statusEl.textContent = `● ${p.status || '就绪'}`;
+                    left.appendChild(nameEl);
+                    left.appendChild(document.createTextNode(" "));
+                    left.appendChild(statusEl);
+                    if (p.is_default) {
+                        const badge = document.createElement("span");
+                        badge.style.cssText = "font-size:10px; background:#dbeafe; color:#1d4ed8; padding:1px 4px; border-radius:3px; margin-left:4px;";
+                        badge.textContent = "默认";
+                        left.appendChild(badge);
+                    }
+                    const actions = document.createElement("div");
+                    actions.style.cssText = "display:flex; gap:6px;";
+                    const testBtn = document.createElement("button");
+                    testBtn.type = "button";
+                    testBtn.className = "nav-btn";
+                    testBtn.style.cssText = "border:1px solid #cbd5e1; padding:2px 8px; font-size:11px;";
+                    testBtn.textContent = "测试页";
+                    testBtn.addEventListener("click", () => DashboardService.testPage(p.name));
+                    const defBtn = document.createElement("button");
+                    defBtn.type = "button";
+                    defBtn.className = "nav-btn";
+                    defBtn.style.cssText = "border:1px solid #cbd5e1; padding:2px 8px; font-size:11px;";
+                    defBtn.textContent = "设为默认";
+                    defBtn.addEventListener("click", () => DashboardService.setDefault(p.name));
+                    actions.appendChild(testBtn);
+                    actions.appendChild(defBtn);
+                    row.appendChild(left);
+                    row.appendChild(actions);
+                    cardList.appendChild(row);
+                });
             }
 
             if (showToast) logToConsole("打印机列表刷新完成", "success");
@@ -1254,12 +1412,22 @@ window.DashboardService = {
                 const bestDrv = drvs.find(d => d.id.includes("foo2zjs") || d.id.includes("hplip") || d.id.includes("splix")) || drvs[0];
 
                 if (box) {
-                    box.innerHTML = drvs.map(d => `
-                        <div style="padding:6px 8px; border-bottom:1px solid #f1f5f9; cursor:pointer;" onclick="DashboardService.pickDriver('${d.id}')">
-                            <b style="color:#0284c7;">${d.id}</b><br>
-                            <span style="color:#64748b; font-size:10px;">${d.name || d.info}</span>
-                        </div>
-                    `).join('');
+                    box.textContent = "";
+                    drvs.forEach(d => {
+                        const row = document.createElement("div");
+                        row.style.cssText = "padding:6px 8px; border-bottom:1px solid #f1f5f9; cursor:pointer;";
+                        row.addEventListener("click", () => DashboardService.pickDriver(d.id));
+                        const idEl = document.createElement("b");
+                        idEl.style.color = "#0284c7";
+                        idEl.textContent = d.id;
+                        const infoEl = document.createElement("span");
+                        infoEl.style.cssText = "color:#64748b; font-size:10px;";
+                        infoEl.textContent = d.name || d.info || "";
+                        row.appendChild(idEl);
+                        row.appendChild(document.createElement("br"));
+                        row.appendChild(infoEl);
+                        box.appendChild(row);
+                    });
                 }
 
                 if (autoPick && bestDrv) {
@@ -1310,11 +1478,11 @@ window.DashboardService = {
         const alertBox = document.getElementById("add-printer-alert");
 
         if (!uri) {
-            if (alertBox) alertBox.innerHTML = '<span style="color:#ef4444;">请选取物理硬件端口</span>';
+            if (alertBox) setColoredText(alertBox, "请选取物理硬件端口", "#ef4444");
             return;
         }
         if (!name) {
-            if (alertBox) alertBox.innerHTML = '<span style="color:#ef4444;">请输入打印机标识名称</span>';
+            if (alertBox) setColoredText(alertBox, "请输入打印机标识名称", "#ef4444");
             return;
         }
 
@@ -1324,11 +1492,12 @@ window.DashboardService = {
         fd.append("name", name);
 
         if (ppdFileInput && ppdFileInput.files.length > 0) {
+            if (!checkUploadSize(ppdFileInput.files, alertBox)) return;
             fd.append("ppd_file", ppdFileInput.files[0]);
             logToConsole(`正在使用本地 PPD 驱动 [${ppdFileInput.files[0].name}] 部署设备...`);
         } else {
             if (!driver) {
-                if (alertBox) alertBox.innerHTML = '<span style="color:#ef4444;">未匹配到内置驱动，请在下方选取 .ppd 驱动文件后再安装</span>';
+                if (alertBox) setColoredText(alertBox, "未匹配到内置驱动，请在下方选取 .ppd 驱动文件后再安装", "#ef4444");
                 return;
             }
             fd.append("driver", driver);
@@ -1336,7 +1505,7 @@ window.DashboardService = {
 
         try {
             const resp = await fetch("/api/printer_admin", { method: "POST", body: fd });
-            const res = await resp.json();
+            const res = await parseJsonResponse(resp);
             if (alertBox) setColoredText(alertBox, res.msg, res.success ? "#10b981" : "#ef4444");
             logToConsole(res.msg, res.success ? "success" : "error");
             if (res.success) {
@@ -1344,7 +1513,8 @@ window.DashboardService = {
                 if (ppdFileInput) ppdFileInput.value = "";
             }
         } catch (e) {
-            logToConsole(`添加设备异常: ${e.message}`, "error");
+            if (alertBox) setColoredText(alertBox, e.isOversize ? e.message : `添加设备异常: ${e.message}`, "#ef4444");
+            logToConsole(e.isOversize ? e.message : `添加设备异常: ${e.message}`, "error");
         }
     },
 
@@ -1397,6 +1567,7 @@ window.DashboardService = {
 
 // ==================== 6. 云邮箱服务 ====================
 window.MailService = {
+    _savedDefaultPrinter: "",
     loadConfig: async function() {
         try {
             const resp = await fetch("/api/mail_config");
@@ -1412,6 +1583,9 @@ window.MailService = {
                 pwdEl.value = cfg.password || "";
                 if (cfg.password) pwdEl.placeholder = "已保存（圆点显示，不改直接保存）";
             }
+            // 默认打印机回填：列表还没加载完也先补一个同名选项占住已保存值，保存时不会被冲掉
+            this._savedDefaultPrinter = cfg.default_printer || "";
+            ensureSelectValue(document.getElementById("mail-default-printer"), this._savedDefaultPrinter);
             if (document.getElementById("mail-keyword")) document.getElementById("mail-keyword").value = cfg.keyword || "";
             if (document.getElementById("mail-whitelist")) document.getElementById("mail-whitelist").value = cfg.whitelist || "";
             const tokenEl = document.getElementById("mail-pushplus-token");
@@ -1433,10 +1607,15 @@ window.MailService = {
         if (!fd.has("enable")) {
             fd.append("enable", "false");
         }
+        // select 为空（列表未加载完）时用已保存值兜底，绝不静默覆盖成空
+        const mailPrinterSel = document.getElementById("mail-default-printer");
+        const mailPrinterVal = (mailPrinterSel && mailPrinterSel.value) || this._savedDefaultPrinter || "";
+        fd.set("default_printer", mailPrinterVal);
 
         try {
             const resp = await fetch("/api/mail_config", { method: "POST", body: fd });
             const res = await resp.json();
+            if (res.success) this._savedDefaultPrinter = mailPrinterVal;
             if (alertBox) setColoredText(alertBox, res.msg, res.success ? "#10b981" : "#ef4444");
             logToConsole(`云邮箱配置更新: ${res.msg}`, res.success ? "success" : "error");
         } catch (e) {

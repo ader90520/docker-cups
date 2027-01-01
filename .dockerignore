@@ -1,8 +1,11 @@
 # 构建上下文瘦身。注意：modules/（含 slim 版需要的 cv2.so）、webapp/、i18/、entrypoint.sh
-# 都是 Dockerfile 的 COPY 来源，绝不能排除。
+# 都是 Dockerfile 的 COPY 来源，绝不能排除；host/（宿主机热插拔脚本）也不排除。
 .git
 .github
 README.md
 **/__pycache__
 **/*.pyc
 .DS_Store
+# 运行时数据（邮箱/PushPlus 凭据等），靠卷挂载到 /opt/webapp/data，
+# 绝不能打进镜像；entrypoint 启动时会 mkdir -p 该目录，排除不影响运行。
+webapp/data

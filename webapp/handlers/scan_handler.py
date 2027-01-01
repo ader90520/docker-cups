@@ -6,10 +6,13 @@ import re
 import time
 import threading
 import subprocess
-from handlers.base_handler import BaseHandler, get_cups_env
+from handlers.base_handler import BaseHandler, get_cups_env, is_valid_printer_name
 
 SCANS_DIR = "/scans"
-os.makedirs(SCANS_DIR, exist_ok=True)
+try:
+    os.makedirs(SCANS_DIR, exist_ok=True)
+except Exception as e:
+    print(f"[ScanHandler] 扫描目录初始化异常: {e}", flush=True)
 
 # 全局硬件扫描互斥锁，彻底杜绝多端并发导致的 Device I/O 锁死
 SCAN_LOCK = threading.Lock()
@@ -82,7 +85,7 @@ def enumerate_all_scanners():
 
     # 3. 硬件级 USB 原始连通性检查（如果前两步都没识别到）
     usb_status = "未发现任何 USB 打印/扫描设备"
-    ok_ls, out_ls, _ = run_cmd(["lsusb"])
+    ok_ls, out_ls, _ = run_cmd(["lsusb"], timeout=3)
     if ok_ls and out_ls:
         has_printer_chip = False
         for line in out_ls.splitlines():
@@ -102,10 +105,12 @@ def validate_safe_file_path(filename):
     safe_name = os.path.basename(filename)
     if not re.match(r'^[a-zA-Z0-9_\-]+\.(jpg|jpeg|png|pnm|pdf)$', safe_name, re.I):
         return None
-    full_path = os.path.abspath(os.path.join(SCANS_DIR, safe_name))
-    if not full_path.startswith(os.path.abspath(SCANS_DIR) + os.sep):
+    # realpath 解析符号链接后再比对，链接指向目录外一律拒绝
+    base_dir = os.path.realpath(SCANS_DIR)
+    full_path = os.path.realpath(os.path.join(base_dir, safe_name))
+    if os.path.commonpath([base_dir, full_path]) != base_dir or full_path == base_dir:
         return None
-    if not os.path.exists(full_path):
+    if not os.path.isfile(full_path):
         return None
     return full_path
 
@@ -211,17 +216,36 @@ class ScanHandler(BaseHandler):
                     returncode, stderr_data = run_scanimage_to_file(cmd_pnm, temp_pnm, env, timeout=60)
 
                     if returncode == 0 and os.path.exists(temp_pnm) and os.path.getsize(temp_pnm) > 0:
+                        convert_err = ""
                         try:
-                            subprocess.run(["convert", temp_pnm, "-quality", "95", final_jpg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                        except Exception:
-                            pass
+                            conv = subprocess.run(["convert", temp_pnm, "-quality", "95", final_jpg],
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+                            if conv.returncode != 0:
+                                convert_err = conv.stderr.strip() or f"convert 返回码 {conv.returncode}"
+                        except subprocess.TimeoutExpired:
+                            convert_err = "convert 转换超时（15 秒）"
+                        except Exception as e:
+                            convert_err = str(e)
 
-                        if not os.path.exists(final_jpg):
-                            from PIL import Image
-                            with Image.open(temp_pnm) as img:
-                                img.save(final_jpg, format="JPEG", quality=95)
+                        if convert_err or not (os.path.exists(final_jpg) and os.path.getsize(final_jpg) > 0):
+                            # convert 失败先记原因，再用 PIL 兜底；兜底也失败如实报错
+                            if os.path.exists(final_jpg):
+                                try: os.remove(final_jpg)
+                                except Exception: pass
+                            try:
+                                from PIL import Image
+                                with Image.open(temp_pnm) as img:
+                                    img.convert("RGB").save(final_jpg, format="JPEG", quality=95)
+                                if convert_err:
+                                    print(f"[ScanHandler] convert 失败已用 PIL 兜底: {convert_err}", flush=True)
+                            except Exception as pil_err:
+                                self.write_json(False, f"扫描图像转换失败: convert 报告 {convert_err or '无输出'}；PIL 兜底也失败: {pil_err}")
+                                return
 
                         is_success = (os.path.exists(final_jpg) and os.path.getsize(final_jpg) > 0)
+                        if not is_success:
+                            self.write_json(False, f"扫描图像转换失败: convert 报告 {convert_err or '输出为空'}")
+                            return
                     else:
                         err_pnm = stderr_data.decode("utf-8", errors="ignore").strip()
                         self.write_json(False, f"扫描硬件通信失败: {err_pnm or last_err or '设备无响应'}")
@@ -301,20 +325,24 @@ class ScanPrintHandler(BaseHandler):
                 copies_int = int(copies)
                 if not (1 <= copies_int <= 99):
                     copies_int = 1
-            except ValueError:
+            except (ValueError, TypeError):
                 copies_int = 1
+
+            if printer and not is_valid_printer_name(printer):
+                self.write_json(False, "非法打印机设备名称")
+                return
 
             env = get_cups_env()
 
             if not printer:
-                res_d = subprocess.run(["lpstat", "-d"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+                res_d = subprocess.run(["lpstat", "-d"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env, timeout=3)
                 for line in res_d.stdout.splitlines():
                     if ":" in line or "：" in line:
                         printer = line.replace("：", ":").split(":")[-1].strip()
                         break
 
             if not printer:
-                res_a = subprocess.run(["lpstat", "-a"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+                res_a = subprocess.run(["lpstat", "-a"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env, timeout=3)
                 lines = res_a.stdout.splitlines()
                 if lines:
                     printer = lines[0].split()[0].strip()
