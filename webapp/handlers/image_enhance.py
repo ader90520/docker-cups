@@ -323,13 +323,146 @@ def _projection_crop(img, border=12):
     return img[y1:y2, x1:x2]  # 白边由调用方渲染后补，理由同 _warp_paper
 
 
+def _dewarp_full_frame(img):
+    """满幅书页弯曲校正：文字行基线偏差的稳健多项式重映射。
+
+    检测文字连通域底边（基线），按行聚类后取每行基线中位数，
+    每个字相对本行中位数的偏差 d 拟合为
+    d(x,y) = (a+b*yn)*xn + (c+e*yn)*(xn^2-1/3)（xn/yn 为 [-1,1] 归一化坐标），
+    a/c 是整页倾斜与弓形弯曲，b/e 允许弯曲随纵向变化（书脊侧更弯）。
+    IRLS 稳健拟合抗插图/拼音离群点。安全门（任一不满足直接跳过，宁可不校正）：
+    有效行 >=4、字数 >=60、拟合后残差明显下降、最大位移 <=1.1% 画面高、
+    位移太小（<0.15%）也不做，避免无谓重采样发虚。
+    """
+    h, w = img.shape[:2]
+    scale = 1100.0 / max(h, w)
+    small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    sh, sw = small.shape[:2]
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY_INV, 51, 25)
+    n, _lab, stats, _cents = cv2.connectedComponentsWithStats(ink, 8)
+    comps = []
+    for i in range(1, n):
+        x, y, cw, ch, area = stats[i]
+        if 4 <= cw <= 34 and 6 <= ch <= 34 and area >= 10 and 0.04 * sw < x < 0.97 * sw:
+            comps.append((x + cw / 2.0, y + ch))
+    if len(comps) < 60:
+        return img
+    comps = np.array(comps)
+    comps = comps[np.argsort(comps[:, 1])]
+    lines, cur = [], [comps[0]]
+    for c in comps[1:]:
+        if abs(c[1] - np.median([q[1] for q in cur])) < 9:
+            cur.append(c)
+        else:
+            lines.append(cur)
+            cur = [c]
+    lines.append(cur)
+    pts, n_lines = [], 0
+    for line in lines:
+        line = np.array(line)
+        if len(line) >= 7 and line[:, 0].max() - line[:, 0].min() > sw * 0.35:
+            n_lines += 1
+            med = np.median(line[:, 1])
+            for x, y in line:
+                pts.append((x / sw, y / sh, y - med))
+    if n_lines < 4 or len(pts) < 60:
+        return img
+    pts = np.array(pts)
+    xn = (pts[:, 0] - 0.5) * 2
+    yn = (pts[:, 1] - 0.5) * 2
+    d = pts[:, 2]
+    basis = np.column_stack([xn, xn * yn, xn ** 2 - 1.0 / 3, (xn ** 2 - 1.0 / 3) * yn])
+    wgt = np.ones(len(d))
+    coef = np.zeros(4)
+    for _ in range(30):
+        bw = basis * np.sqrt(wgt)[:, None]
+        coef = np.linalg.solve(bw.T @ bw + np.diag([0.01, 0.5, 0.01, 0.5]),
+                               bw.T @ (d * np.sqrt(wgt)))
+        resid = d - basis @ coef
+        sigma = 1.4826 * np.median(np.abs(resid - np.median(resid))) + 1e-6
+        wgt = 1.0 / np.maximum(1.0, np.abs(resid) / (2.5 * sigma))
+    before = 1.4826 * np.median(np.abs(d - np.median(d)))
+    max_disp = float(np.abs(basis @ coef).max())  # 小图坐标 px
+    if sigma > before * 0.85:  # 拟合解释不了偏差 = 估计不可靠
+        return img
+    if max_disp < 0.0015 * sh or max_disp > 0.011 * sh:
+        return img
+    # 全图重映射：输出 (x,y) 取源图 y + d(x,y)，把弯曲的文字行拉直
+    xs = (np.arange(w, dtype=np.float32) / w - 0.5) * 2
+    ys = (np.arange(h, dtype=np.float32) / h - 0.5) * 2
+    xn_g, yn_g = np.meshgrid(xs, ys)
+    disp = ((coef[0] + coef[1] * yn_g) * xn_g
+            + (coef[2] + coef[3] * yn_g) * (xn_g ** 2 - 1.0 / 3)) / scale
+    map_x = np.tile(np.arange(w, dtype=np.float32), (h, 1))
+    map_y = np.arange(h, dtype=np.float32)[:, None] + disp.astype(np.float32)
+    return cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+
+
+def _clean_edge_residue(img):
+    """满幅书页边缘残留清理：与画面边缘连通的非纸面残条漂白成白边。
+
+    桌面木条（高饱和）、相邻页暗条/字迹残片（低亮度）只在贴边窄带内、
+    且与边缘连通时才漂白；正文/页眉/页码被纸面白区包围、不与边缘连通，
+    不会被误伤。掩膜羽化后与原图融合，避免硬边。
+    """
+    h, w = img.shape[:2]
+    scale = 1100.0 / max(h, w)
+    small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    sh, sw = small.shape[:2]
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    nonpaper = (((hsv[:, :, 1] > 32) & (hsv[:, :, 2] < 235))
+                | ((hsv[:, :, 1] > 18) & (hsv[:, :, 2] < 185))
+                | (hsv[:, :, 2] < 95)).astype(np.uint8)
+    # 只允许贴边窄带：左右 3.0% 宽、上下 2.2% 高（再宽会吃到页眉横幅）
+    band = np.zeros((sh, sw), bool)
+    band[:, :int(sw * 0.030)] = True
+    band[:, int(sw * 0.970):] = True
+    band[:int(sh * 0.022), :] = True
+    band[int(sh * 0.978):, :] = True
+    nonpaper = (nonpaper & band).astype(np.uint8)
+    n, lab = cv2.connectedComponents(nonpaper, 8)
+    border_labels = set(np.unique(np.concatenate(
+        [lab[0, :], lab[-1, :], lab[:, 0], lab[:, -1]]))) - {0}
+    mask = np.isin(lab, list(border_labels)).astype(np.uint8) * 255 if border_labels \
+        else np.zeros((sh, sw), np.uint8)
+    # 淡蓝色相邻页条饱和度太低抓不住：贴边列平均呈冷色（蓝-红为正）且
+    # 从边缘连续出现才整列漂白，暖色纸面列蓝-红为负，不会误伤
+    cool = ((small[:, :, 0].astype(np.int16) - small[:, :, 2].astype(np.int16)) > 15).mean(axis=0)
+    limit = int(sw * 0.035)
+    x = 0
+    while x < limit and cool[x] > 0.15:
+        mask[:, x] = 255
+        x += 1
+    x = sw - 1
+    while x > sw - 1 - limit and cool[x] > 0.15:
+        mask[:, x] = 255
+        x -= 1
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+    mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+    alpha = cv2.GaussianBlur(mask, (0, 0), 2).astype(np.float32)[:, :, None] / 255.0
+    return (img * (1 - alpha) + 255 * alpha).astype(np.uint8)
+
+
 def detect_and_crop_paper_content(img, border=12):
     """切除纸外背景并拉正：先找纸张四角做透视变换，找不到回退亮度投影切边。"""
     if img is None:
         return img
     try:
         if _is_full_frame_paper(img):
-            return _trim_nonpaper_edges(img)  # 书页占满画面：不拉正，只裁边缘桌面带
+            # 书页占满画面：不做透视（防误裁），裁边缘桌面带后做弯曲校正+残留清理
+            img = _trim_nonpaper_edges(img)
+            try:
+                img = _dewarp_full_frame(img)
+            except Exception:
+                pass
+            try:
+                img = _clean_edge_residue(img)
+            except Exception:
+                pass
+            return img
         quad = _find_paper_quad(img)
         if quad is not None:
             warped = _warp_paper(img, quad, border)
@@ -375,7 +508,9 @@ def render_vector_like_document(img, is_color=False, density="dark"):
     #    旧版高斯模糊会把文字行带进背景，归一化后浅笔画被一起漂白发虚。
     ds = 240.0 / max(h, w)
     small = cv2.resize(img, (int(w * ds), int(h * ds)), interpolation=cv2.INTER_AREA)
-    k = max(5, int(max(small.shape[:2]) / 12) | 1)
+    # 核取小一些让背景场跟随书脊侧窄阴影带，归一化才能把阴影漂白均匀；
+    # 文字笔画远细于此核，闭运算仍能把文字从背景估计中抹掉
+    k = max(5, int(max(small.shape[:2]) / 18) | 1)
     bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE,
                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     bg_small = cv2.GaussianBlur(bg_small, (0, 0), 3)
