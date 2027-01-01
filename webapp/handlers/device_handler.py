@@ -25,6 +25,31 @@ def run_cmd(cmd, env=None, timeout=3):
     except Exception as e:
         return False, "", str(e)
 
+def filter_jobs_for_printer(printer_name, pending_jobs_output):
+    """只留本台的 pending jobs：job id 形如 <打印机名>-<数字>。
+    别的打印机的任务/报错关键词绝不能串到本台状态上。"""
+    prefix = f"{printer_name}-"
+    kept = []
+    for line in (pending_jobs_output or "").splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        job_id = parts[0]
+        if job_id.startswith(prefix) and job_id[len(prefix):].isdigit():
+            kept.append(line)
+    return "\n".join(kept)
+
+def filter_lpstat_p_for_printer(printer_name, lpstat_p_output):
+    """只留本台的 lpstat -p 状态行（printer <名> is idle/disabled...）。"""
+    kept = []
+    for line in (lpstat_p_output or "").splitlines():
+        stripped = line.strip()
+        for head in (f"printer {printer_name}", f"打印机 {printer_name}"):
+            if stripped == head or stripped.startswith(head + " ") or stripped.startswith(head + "\t"):
+                kept.append(line)
+                break
+    return "\n".join(kept)
+
 def parse_printer_detailed_status(printer_name, lpstat_l_output, pending_jobs_output, lpstat_p_output):
     status_info = {
         "is_shared": False,
@@ -41,7 +66,9 @@ def parse_printer_detailed_status(printer_name, lpstat_l_output, pending_jobs_ou
     printer_block = ""
     is_target = False
     for line in lpstat_l_output.splitlines():
-        if line.startswith(f"printer {printer_name}") or line.startswith(f"打印机 {printer_name}"):
+        # 名字后必须跟空白/行尾，防止 PrinterA 误吞 PrinterA2 的 block
+        if any(line == head or line.startswith(head + " ") or line.startswith(head + "\t")
+               for head in (f"printer {printer_name}", f"打印机 {printer_name}")):
             is_target = True
             printer_block += line + "\n"
         elif is_target:
@@ -49,9 +76,10 @@ def parse_printer_detailed_status(printer_name, lpstat_l_output, pending_jobs_ou
                 break
             printer_block += line + "\n"
 
+    own_jobs = filter_jobs_for_printer(printer_name, pending_jobs_output)
     block_lower = printer_block.lower()
-    jobs_lower = pending_jobs_output.lower()
-    p_lower = lpstat_p_output.lower()
+    jobs_lower = own_jobs.lower()
+    p_lower = filter_lpstat_p_for_printer(printer_name, lpstat_p_output).lower()
 
     if "shared" in block_lower or "printer-is-shared=true" in block_lower:
         status_info["is_shared"] = True
@@ -91,7 +119,7 @@ def parse_printer_detailed_status(printer_name, lpstat_l_output, pending_jobs_ou
 
     if status_info["error_code"]:
         status_info["state_message"] = f"【{status_info['error_code']}】{status_info['error_desc']}"
-    elif pending_jobs_output.strip():
+    elif own_jobs.strip():
         status_info["state_message"] = "正在打印出纸中..."
     elif "idle" in p_lower:
         status_info["state_message"] = "空闲"
@@ -204,6 +232,7 @@ class DevicesHandler(BaseHandler):
                 "toner_empty": details["toner_empty"],
                 "error_code": details["error_code"],
                 "error_desc": details["error_desc"],
+                "pending_jobs": len([l for l in filter_jobs_for_printer(p, out_jobs).splitlines() if l.strip()]),
                 "has_error": bool(details["error_code"])
             })
 

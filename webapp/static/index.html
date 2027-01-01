@@ -42,7 +42,7 @@
 
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
     <!-- 更新版本号，强制客户端重新下载新逻辑，彻底废弃旧版缓存 -->
-    <script src="/static/js/app.js?v=20270101_ui1" defer></script>
+    <script src="/static/js/app.js?v=20270101_ui2" defer></script>
 </head>
 <body>
 
@@ -400,7 +400,7 @@
                 <div class="card-box" style="padding:0; overflow:hidden;">
                     <div style="background:#0f172a; padding:6px 10px; display:flex; justify-content:space-between; align-items:center;">
                         <span style="font-size:12px; font-weight:700; color:#38bdf8;">📟 系统诊断日志</span>
-                        <button type="button" style="background:none; border:none; color:#94a3b8; font-size:11px; cursor:pointer;" onclick="document.getElementById('ai-diag-console').innerHTML=''">清屏</button>
+                        <button type="button" style="background:none; border:none; color:#94a3b8; font-size:11px; cursor:pointer;" onclick="document.getElementById('ai-diag-console').textContent=''">清屏</button>
                     </div>
                     <div id="ai-diag-console"><div id="diag-empty-tip" style="color:#64748b;">暂无日志</div></div>
                 </div>

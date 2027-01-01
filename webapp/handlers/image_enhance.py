@@ -8,8 +8,27 @@
 """
 
 import io
+import os
+import warnings
 
 import numpy as np
+
+# 宽松像素上限：正常手机照片（含 48MP）远低于此值，只挡解压炸弹式超大图
+MAX_IMAGE_PIXELS = 100_000_000
+# 检测/渲染前的处理长边上限：打印成品最大边 2600、预览 2200，
+# 先缩到 3000 再检测渲染，避免 48MP 全图 float 运算的内存峰值；
+# 成品尺寸由 _fit_render_size 按原始比例折算，保持不变。
+PROCESS_MAX_EDGE = 3000
+
+# cv2 解码的第二道闸：图片头读不出尺寸时（PIL 不认识的格式等），
+# cv2 仍拒绝解码超过像素上限的图，而不是先把全图分配出来再检查。
+# 必须在 import cv2 之前设置；已有更严的外部设置则尊重外部值。
+try:
+    _cv2_pixel_cap = int(os.environ.get("OPENCV_IO_MAX_IMAGE_PIXELS", ""))
+except ValueError:
+    _cv2_pixel_cap = 0
+if not 0 < _cv2_pixel_cap <= MAX_IMAGE_PIXELS:
+    os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_IMAGE_PIXELS)
 
 HAVE_OPENCV = False
 try:
@@ -18,20 +37,177 @@ try:
 except Exception:
     HAVE_OPENCV = False
 
-# 宽松像素上限：正常手机照片（含 48MP）远低于此值，只挡解压炸弹式超大图
-MAX_IMAGE_PIXELS = 100_000_000
+try:
+    from PIL import Image as _PILImage
+    # PIL 规则：像素 > MAX_IMAGE_PIXELS 警告、> 2 倍抛 DecompressionBombError。
+    # 设为上限的一半，使抛错阈值正好对齐本模块的像素上限；
+    # 不能依赖其他模块的设置（导入顺序不同结果不同，曾因此被绕过）。
+    _PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS // 2
+except Exception:
+    _PILImage = None
+
+
+class _ImageTooLargeError(ValueError):
+    """像素数超过上限：明确拒绝，绝不解码全图。"""
+
+
+def _pil_image_module():
+    if _PILImage is not None:
+        return _PILImage
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS // 2
+    return Image
 
 
 def _exceeds_pixel_limit(source):
-    """只读图片头判断像素数是否超限；读不出尺寸时返回 False，交给原有解码路径处理。"""
+    """只读图片头判断像素数是否超限。
+
+    超限（含 PIL 抛 DecompressionBombError）返回 True；
+    尺寸读不出且非炸弹时返回 False，交给原有解码路径，
+    但解码仍受 OPENCV_IO_MAX_IMAGE_PIXELS 与解码后复查限制。
+    """
     try:
-        from PIL import Image
-        if isinstance(source, (bytes, bytearray)):
-            source = io.BytesIO(source)
-        with Image.open(source) as img:
-            return img.width * img.height > MAX_IMAGE_PIXELS
+        Image = _pil_image_module()
     except Exception:
         return False
+    # 防其他模块改掉全局设置后阈值漂移（同值赋值，竞态无害）
+    if Image.MAX_IMAGE_PIXELS != MAX_IMAGE_PIXELS // 2:
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS // 2
+    try:
+        if isinstance(source, (bytes, bytearray)):
+            source = io.BytesIO(source)
+        with warnings.catch_warnings():
+            # 50MP 以上 PIL 会警告；本模块有明确的尺寸复查，警告只刷日志
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(source) as img:
+                return img.width * img.height > MAX_IMAGE_PIXELS
+    except Image.DecompressionBombError:
+        return True
+    except Exception:
+        return False
+
+
+def _shrink_to_process_edge(img):
+    """长边超过 PROCESS_MAX_EDGE 先缩小，返回 (图, 原长边/现长边 折算系数)。"""
+    h, w = img.shape[:2]
+    long_edge = max(h, w)
+    if long_edge <= PROCESS_MAX_EDGE:
+        return img, 1.0
+    scale = PROCESS_MAX_EDGE / float(long_edge)
+    resized = cv2.resize(img, (max(1, int(round(w * scale))),
+                               max(1, int(round(h * scale)))),
+                         interpolation=cv2.INTER_AREA)
+    return resized, long_edge / float(PROCESS_MAX_EDGE)
+
+
+def _fit_render_size(img, cap, factor):
+    """裁切后折算回成品尺寸：目标长边 = min(成品上限, 裁切长边×折算系数)。
+
+    未预缩（factor=1）时与原行为一致（只缩不放）；
+    预缩过且裁切占比小时补放大回原成品尺寸，最终尺寸不变。
+    """
+    h, w = img.shape[:2]
+    long_edge = max(h, w)
+    target = min(cap, int(round(long_edge * factor)))
+    if target == long_edge or target < 1:
+        return img
+    scale = target / float(long_edge)
+    interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    return cv2.resize(img, (max(1, int(round(w * scale))),
+                            max(1, int(round(h * scale)))),
+                      interpolation=interp)
+
+
+def _decode_alpha_on_white(source):
+    """带透明通道的图用 PIL 合成到白底，返回 (BGR uint8, 折算系数)。
+
+    无透明通道或 PIL 读不了时返回 None，调用方走原 cv2 路径
+    （cv2.IMREAD_COLOR 会把透明区按黑处理，故透明图不能走那条路；
+    IMREAD_UNCHANGED 又不应用 EXIF 方向，手机照片会躺倒）。
+    像素超限抛 _ImageTooLargeError，绝不解码。
+    """
+    try:
+        Image = _pil_image_module()
+    except Exception:
+        return None
+    try:
+        if isinstance(source, (bytes, bytearray)):
+            source = io.BytesIO(source)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(source) as img:
+                if img.width * img.height > MAX_IMAGE_PIXELS:
+                    raise _ImageTooLargeError(
+                        f"图片像素数 {img.width}x{img.height} 超过上限 {MAX_IMAGE_PIXELS}")
+                has_alpha = (img.mode in ("RGBA", "LA", "PA", "RGBa")
+                             or (img.mode == "P" and "transparency" in img.info))
+                if not has_alpha:
+                    return None
+                try:
+                    orientation = img.getexif().get(274, 1)
+                except Exception:
+                    orientation = 1
+                orig_long = max(img.width, img.height)
+                # 转预乘 alpha（RGBa）再缩小：透明区的 RGB 不会渗进边缘形成黑边；
+                # 合成公式随之简化为 预乘RGB + (255-alpha)
+                work = img.convert("RGBA").convert("RGBa")
+                if orig_long > PROCESS_MAX_EDGE:
+                    work.thumbnail((PROCESS_MAX_EDGE, PROCESS_MAX_EDGE),
+                                   Image.LANCZOS)
+                factor = orig_long / float(max(work.width, work.height))
+                transpose = getattr(Image, "Transpose", Image)
+                method = {
+                    2: transpose.FLIP_LEFT_RIGHT,
+                    3: transpose.ROTATE_180,
+                    4: transpose.FLIP_TOP_BOTTOM,
+                    5: transpose.TRANSPOSE,
+                    6: transpose.ROTATE_270,
+                    7: transpose.TRANSVERSE,
+                    8: transpose.ROTATE_90,
+                }.get(orientation)
+                if method is not None:
+                    work = work.transpose(method)
+                arr = np.asarray(work).astype(np.uint16)
+                alpha = arr[:, :, 3:4]
+                rgb = np.minimum(arr[:, :, :3] + (255 - alpha), 255)
+                bgr = np.ascontiguousarray(rgb[:, :, ::-1].astype(np.uint8))
+                return bgr, factor
+    except _ImageTooLargeError:
+        raise
+    except Image.DecompressionBombError:
+        raise _ImageTooLargeError(f"图片像素数超过上限 {MAX_IMAGE_PIXELS}")
+    except Exception:
+        return None
+
+
+def _decode_bgr(source):
+    """解码为 BGR uint8 并预缩到处理长边，返回 (图或 None, 折算系数)。
+
+    source 为 bytes（预览端）或文件路径（打印端）。
+    透明图合成白底；灰度/16 位/CMYK 等由 cv2.IMREAD_COLOR 归一，
+    与原行为一致。像素超限抛 _ImageTooLargeError。
+    """
+    alpha_result = _decode_alpha_on_white(source)
+    if alpha_result is not None:
+        return alpha_result
+    try:
+        if isinstance(source, (bytes, bytearray)):
+            img = cv2.imdecode(np.frombuffer(source, np.uint8), cv2.IMREAD_COLOR)
+        else:
+            img = cv2.imread(source, cv2.IMREAD_COLOR)
+    except cv2.error as e:
+        # 图片头读不出尺寸、靠 cv2 像素上限拦下的超大图，同样明确拒绝，
+        # 不能被上层当普通失败把原图回吐/回退
+        if "MAX_IMAGE_PIXELS" in str(e) or "pixels <=" in str(e):
+            raise _ImageTooLargeError(f"图片像素数超过上限 {MAX_IMAGE_PIXELS}")
+        raise
+    if img is None:
+        return None, 1.0
+    # 图片头读不出尺寸时的兜底复查：超限图不进入检测/渲染
+    if img.shape[0] * img.shape[1] > MAX_IMAGE_PIXELS:
+        raise _ImageTooLargeError(
+            f"图片像素数 {img.shape[1]}x{img.shape[0]} 超过上限 {MAX_IMAGE_PIXELS}")
+    return _shrink_to_process_edge(img)
 
 
 def _order_quad(pts):
@@ -500,7 +676,7 @@ def _blacken_curve_bgr(img, gamma):
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
-def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
+def heal_broken_strokes_and_sharpen(gray_u8, density="normal"):
     """
     专治原图发虚、断笔、浅灰断线：
     1. 横纵微线性闭运算，把发虚断口自动桥接发实，且不让字体变胖
@@ -536,7 +712,7 @@ def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
     return crisp.astype(np.uint8)
 
 
-def render_vector_like_document(img, is_color=False, density="dark"):
+def render_vector_like_document(img, is_color=False, density="normal"):
     """
     矢量级纤细高清文本引擎（含原图发虚断线发实修复）
     """
@@ -630,24 +806,23 @@ def render_vector_like_document(img, is_color=False, density="dark"):
         return result
 
 
-def enhance_camscanner_precise(raw_bytes, color_mode="monochrome", density="dark"):
-    """预览端：白边 12px、最大边 2200、JPEG 输出；失败时原样返回输入字节。"""
+def enhance_camscanner_precise(raw_bytes, color_mode="monochrome", density="normal"):
+    """预览端：白边 12px、最大边 2200、JPEG 输出；一般失败时原样返回输入字节。
+
+    像素超限是例外：抛 ValueError 明确拒绝（调用方已有异常处理回 500），
+    不能把超大原图原样回给浏览器解码。
+    """
+    if not HAVE_OPENCV:
+        return raw_bytes
+    if _exceeds_pixel_limit(raw_bytes):
+        raise _ImageTooLargeError(f"图片像素数超过上限 {MAX_IMAGE_PIXELS}，已拒绝处理")
     try:
-        if not HAVE_OPENCV:
-            return raw_bytes
-        if _exceeds_pixel_limit(raw_bytes):
-            return raw_bytes
-        nparr = np.frombuffer(raw_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        img, factor = _decode_bgr(raw_bytes)
         if img is None:
             return raw_bytes
 
         img = detect_and_crop_paper_content(img, border=12)
-
-        h, w = img.shape[:2]
-        if max(h, w) > 2200:
-            scale = 2200.0 / max(h, w)
-            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        img = _fit_render_size(img, 2200, factor)
 
         is_color = (str(color_mode).strip().lower() == "color")
         result = render_vector_like_document(img, is_color=is_color, density=density)
@@ -656,42 +831,50 @@ def enhance_camscanner_precise(raw_bytes, color_mode="monochrome", density="dark
         result = cv2.copyMakeBorder(result, 12, 12, 12, 12,
                                     cv2.BORDER_CONSTANT, value=[255, 255, 255])
 
-        _, enc = cv2.imencode(".jpg", result, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+        ok, enc = cv2.imencode(".jpg", result, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+        if not ok or enc is None:
+            return raw_bytes
         return enc.tobytes()
+    except _ImageTooLargeError:
+        raise
     except Exception:
         return raw_bytes
 
 
-def process_image_fast_enhance(in_path, out_path, color_mode="monochrome", density="dark"):
+def process_image_fast_enhance(in_path, out_path, color_mode="monochrome", density="normal"):
     """打印端：白边 16px、最大边 2600、按 out_path 扩展名写文件（打印为 PNG，邮件增强为 JPG）。"""
     if not HAVE_OPENCV:
         return False
 
     try:
         if _exceeds_pixel_limit(in_path):
+            print(f"[FastEnhance] 图片像素数超过上限 {MAX_IMAGE_PIXELS}，已拒绝处理: {in_path}",
+                  flush=True)
             return False
-        raw_img = cv2.imread(in_path, cv2.IMREAD_COLOR)
+        raw_img, factor = _decode_bgr(in_path)
         if raw_img is None:
             return False
 
-        # 1. 投影切边消除暗边
+        # 1. 投影切边消除暗边（解码时已预缩到处理长边，检测/渲染不再吃全图）
         img = detect_and_crop_paper_content(raw_img, border=16)
-        h, w = img.shape[:2]
 
-        # 2. 原生保持 2600px 渲染尺寸，不额外缩放
-        max_dim = max(h, w)
-        if max_dim > 2600:
-            scale = 2600.0 / max_dim
-            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        # 2. 折算回 2600px 成品渲染尺寸，最终尺寸与预缩前一致
+        img = _fit_render_size(img, 2600, factor)
 
         is_color = (str(color_mode).strip().lower() == "color")
         result = render_vector_like_document(img, is_color=is_color, density=density)
         result = cv2.copyMakeBorder(result, 16, 16, 16, 16,
                                     cv2.BORDER_CONSTANT, value=[255, 255, 255])
 
-        # 3. 无损 PNG 交付 CUPS（扩展名决定实际编码，与原行为一致）
-        cv2.imwrite(out_path, result)
+        # 3. 无损 PNG 交付 CUPS（扩展名决定实际编码，与原行为一致）；
+        #    写失败如实返回 False，不能假报成功让调用方拿不存在的文件去打印
+        if not cv2.imwrite(out_path, result):
+            print(f"[FastEnhance] 写出增强图失败: {out_path}", flush=True)
+            return False
         return True
+    except _ImageTooLargeError as e:
+        print(f"[FastEnhance] {e}: {in_path}", flush=True)
+        return False
     except Exception as e:
         print(f"[FastEnhance] 出纸增强异常: {e}", flush=True)
         return False

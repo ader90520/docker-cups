@@ -8,8 +8,12 @@ class EnhancePreviewHandler(BaseHandler):
     def post(self):
         try:
             files = self.request.files.get("file", [])
-            color_mode = self.get_argument("color_mode", "monochrome").strip()
-            density = self.get_argument("density", "dark").strip().lower()
+            color_mode = self.get_argument("color_mode", "monochrome").strip().lower()
+            if color_mode not in ["monochrome", "color"]:
+                color_mode = "monochrome"
+            density = self.get_argument("density", "normal").strip().lower()
+            if density not in ["normal", "dark", "ultra"]:
+                density = "normal"
 
             if not files:
                 self.set_status(400)

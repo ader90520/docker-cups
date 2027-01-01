@@ -29,6 +29,7 @@ from handlers.scan_handler import (
     ScanPrintHandler
 )
 from handlers.enhance_handler import EnhancePreviewHandler
+from handlers.base_handler import MAX_REQUEST_BYTES
 
 STATIC_PATH = os.path.join(BASE_DIR, "static")
 SCANS_PATH = "/scans"
@@ -59,8 +60,10 @@ class ScanDeleteHandler(tornado.web.RequestHandler):
         try:
             data = json.loads(self.request.body.decode('utf-8'))
             fname = os.path.basename(data.get("filename", ""))
-            target = os.path.join(SCANS_PATH, fname)
-            if fname and os.path.exists(target):
+            # realpath 防符号链接逃逸：只删 /scans 内的真实文件
+            base_dir = os.path.realpath(SCANS_PATH)
+            target = os.path.realpath(os.path.join(base_dir, fname))
+            if fname and os.path.commonpath([base_dir, target]) == base_dir and target != base_dir and os.path.isfile(target):
                 os.remove(target)
                 self.write(json.dumps({"success": True, "msg": f"文件 {fname} 已删除"}))
             else:
@@ -132,7 +135,10 @@ if __name__ == "__main__":
     app = make_app()
     server = tornado.httpserver.HTTPServer(
         app,
-        max_buffer_size=20971520,
+        # 请求上限 100MB（BaseHandler.prepare 回明确 413 文案）；
+        # buffer 多留 16MB 余量，让略超限的请求能走到 handler 拿到文案，
+        # 远超限的仍由底层直接断开，防内存被打爆
+        max_buffer_size=MAX_REQUEST_BYTES + 16 * 1024 * 1024,
         idle_connection_timeout=25
     )
     server.listen(8088, address="0.0.0.0")
