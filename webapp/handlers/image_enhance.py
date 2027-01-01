@@ -515,19 +515,21 @@ def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
     # 取两者最小值（最黑实的部分），把横竖断线全部连上
     healed = np.minimum(healed_h, healed_v)
 
-    # 2. 与原图按比例融合，保留圆润自然的抗锯齿边
-    blend_ratio = 0.75 if density == "ultra" else (0.55 if density == "dark" else 0.30)
+    # 2. 与原图按比例融合，保留圆润自然的抗锯齿边。
+    #    桥接量已大幅回调：旧版 dark 0.55 会把相邻笔画间的浅灰缝也填黑，
+    #    密排正文因此发毛粘连（v5 试卷实测），只保留少量修断笔。
+    blend_ratio = 0.35 if density == "ultra" else (0.15 if density == "dark" else 0.10)
     merged = cv2.addWeighted(healed, blend_ratio, gray_u8, 1.0 - blend_ratio, 0)
 
-    # 3. 笔画加权双层锐化 + 黑度曲线：边缘收紧、灰笔画压实黑，
-    #    白底不锐不出光晕（见 _stroke_sharpen_delta）
-    # 黑白渲染本身已近二值化，量比彩色路径小一档，防密排小字粘连
+    # 3. 笔画加权双层锐化 + 黑度曲线：只轻微收紧边缘。
+    #    黑白渲染已近二值化，后锐化/压黑过量只会把笔画撑粗撑毛，
+    #    清晰度主要靠渲染前的预锐化 + 高阈值偏移（见 render 的黑白分支）。
     if density == "ultra":
-        a_small, a_mid, gamma = 1.05, 0.50, 1.25
+        a_small, a_mid, gamma = 0.55, 0.25, 1.10
     elif density == "normal":
-        a_small, a_mid, gamma = 0.65, 0.30, 1.10
+        a_small, a_mid, gamma = 0.25, 0.10, 0.98
     else:  # dark
-        a_small, a_mid, gamma = 0.85, 0.42, 1.18
+        a_small, a_mid, gamma = 0.30, 0.12, 1.00
     gray_f = merged.astype(np.float32)
     crisp = np.clip(gray_f + _stroke_sharpen_delta(gray_f, a_small, a_mid), 0, 255)
     crisp = 255.0 * (crisp / 255.0) ** gamma
@@ -560,16 +562,33 @@ def render_vector_like_document(img, is_color=False, density="dark"):
 
         # 3. 软自适应二值化：笔画只要比周围纸面暗就保留，
         #    光线不匀/反光处浅笔画不被全局阈值吃掉；密度档位调增益与门槛。
+        #    v6 重新标定：旧版 off=18 太低，笔画边缘的浅灰抗锯齿带
+        #    （diff 18-50）全被判成墨，笔画撑粗约一圈、边缘发毛粘连；
+        #    抬高 off 并加陡 gain，只让真正的笔画芯变黑，粗细接近原印刷。
+        #    阈值前先预锐化把被拍照模糊摊开的边缘收紧，阈值切口更干净；
+        #    预锐化同时抬高笔画芯的 diff，浅笔画不因 off 抬高而断掉。
+        if density == "ultra":
+            gain, off_delta, pre = 11.0, -14.0, 1.0
+        elif density == "normal":
+            gain, off_delta, pre = 13.0, 6.0, 1.2
+        else:  # dark (推荐)
+            gain, off_delta, pre = 14.0, 0.0, 1.2
+        gray = np.clip(gray + pre * (gray - cv2.GaussianBlur(gray, (0, 0), 0.9)), 0, 255)
         block = max(31, int(max(h, w) / 28) | 1)
         local = cv2.blur(gray, (block, block))
         diff = local - gray
-        # off 抬高压掉背面透字（与纸面亮度差小），gain 加陡保正面笔画实黑
-        if density == "ultra":
-            gain, off = 10.0, 13.0
-        elif density == "normal":
-            gain, off = 6.0, 23.0
-        else:  # dark (推荐)
-            gain, off = 8.0, 18.0
+        # off 按笔画对比度自适应：原图发虚时笔画芯 diff 本身就小
+        # （实测糊页芯中位 122 vs 清晰页 150-169），固定 off=56 会把
+        # 竖笔画吃断，糊页须降到约 30 才保完整；清晰页用满 56 最干净。
+        # 线性映射两端：芯 122->29、芯 169->55。取画面内部统计，
+        # 避开边缘花布残条污染。档位差异在自适应基准上加减，
+        # 保证 normal/dark/ultra 在任何清晰度下都拉得开。
+        inner = diff[int(h * 0.06):int(h * 0.94), int(w * 0.06):int(w * 0.94)]
+        core = inner[inner > 60]
+        base_off = 48.0
+        if core.size > 500:
+            base_off = float(np.clip(0.55 * np.median(core) - 38.0, 28.0, 56.0))
+        off = base_off + off_delta
         ink = np.clip((diff - off) * gain, 0, 255)
         # 大面积实黑区局部均值也暗，补一条全局暗度通道
         glob = np.clip((215.0 - gray) * 2.0, 0, 255)
