@@ -185,7 +185,9 @@ body {
     padding: 8px 0;
     font-size: 12px;
     font-weight: 600;
-    color: var(--text-sub);
+    color: #334155;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
     cursor: pointer;
     border-radius: 6px;
     transition: all 0.15s;
@@ -519,7 +521,8 @@ body {
     font-family: monospace;
     font-size: 11px;
     padding: 8px;
-    height: 250px;
+    min-height: 56px;
+    max-height: 250px;
     overflow-y: auto;
 }
 
@@ -570,5 +573,40 @@ body {
 
     .sheet-a4-viewport {
         max-height: 344px !important;
+    }
+}
+
+
+/* 界面优化 2027-01-01：空状态矮化、工具栏横滑、防溢出 */
+.preview-tools {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+}
+.preview-tools > * { flex: 0 0 auto; }
+.preview-container.is-empty .viewport-wrapper {
+    min-height: 120px !important;
+    height: 120px !important;
+    max-height: 120px !important;
+}
+.preview-container.is-empty .sheet-a4-viewport {
+    max-height: 104px !important;
+    height: 104px;
+}
+.form-item, .param-grid > * { min-width: 0; }
+.form-ctrl, .printer-select-ctrl { min-width: 0; }
+.card-title { flex-wrap: wrap; gap: 6px; }
+@media (max-width: 900px) {
+    .preview-toolbar { flex-direction: column; align-items: stretch; }
+    #btn-submit {
+        position: sticky;
+        bottom: calc(8px + env(safe-area-inset-bottom));
+        z-index: 5;
+        box-shadow: 0 4px 14px rgba(16, 185, 129, 0.4);
     }
 }

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>在线打印 - CUPS 智能工作台</title>
     <!-- 更新版本号强制刷新客户端与移动端缓存 -->
-    <link rel="stylesheet" href="/static/css/style.css?v=20261109_01">
+    <link rel="stylesheet" href="/static/css/style.css?v=20270101_ui1">
     
     <style>
         .sub-nav-tabs {
@@ -22,9 +22,9 @@
             padding: 8px 12px;
             font-size: 13px;
             font-weight: 600;
-            color: #64748b;
-            background: transparent;
-            border: 1px solid transparent;
+            color: #334155;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
             border-radius: 6px;
             cursor: pointer;
             transition: all 0.2s ease;
@@ -42,7 +42,7 @@
 
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
     <!-- 更新版本号，强制客户端重新下载新逻辑，彻底废弃旧版缓存 -->
-    <script src="/static/js/app.js?v=20261109_01" defer></script>
+    <script src="/static/js/app.js?v=20270101_ui1" defer></script>
 </head>
 <body>
 
@@ -87,7 +87,7 @@
                     </div>
                     <div class="upload-drag-area" id="drag-drop-zone-normal">
                         <div class="upload-drag-icon">📂</div>
-                        <div class="upload-drag-text"><b>点击选取</b> 或 直接将文档/图片拖拽至此处 (可多次追加)</div>
+                        <div class="upload-drag-text"><b>点击选取</b> 文档/图片（可多次追加多选）</div>
                         <input type="file" id="file-input-normal" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp" style="display:none;" onchange="PrintManager.onFilesSelected(this.files)">
                     </div>
                     <div id="file-list-normal" style="margin-top:8px; display:none; flex-direction:column; gap:4px;"></div>
@@ -177,19 +177,19 @@
                             </select>
                         </div>
                         <div class="form-item" id="item-enhance-box">
-                            <label>去黑底增强 (全能王模式)</label>
+                            <label>去黑底增强</label>
                             <select id="p-enhance" class="form-ctrl" onchange="PrintManager.onEnhanceChange()">
-                                <option value="true" selected>开启 (视窗实时白底)</option>
+                                <option value="true" selected>开启 (预览实时白底)</option>
                                 <option value="false">关闭 (原图直打)</option>
                             </select>
                         </div>
                         <!-- 文字浓黑与清晰度档位控制 -->
                         <div class="form-item" id="item-density-box">
-                            <label>文字浓黑度 (防发虚)</label>
+                            <label>文字清晰度</label>
                             <select id="p-density" class="form-ctrl" onchange="PrintManager.onDensityChange()">
-                                <option value="normal">标准清晰 (适中)</option>
-                                <option value="dark" selected>浓黑加粗 (推荐・字迹饱满)</option>
-                                <option value="ultra">极度深黑 (强力消除透印)</option>
+                                <option value="normal" selected>细净清晰 (推荐)</option>
+                                <option value="dark">浓黑</option>
+                                <option value="ultra">超浓黑 (原图发虚时用)</option>
                             </select>
                         </div>
                         <div class="form-item" id="item-page-ranges-box">
@@ -205,10 +205,10 @@
 
             <!-- 右列：紧凑居中实时预览视窗 -->
             <div class="col-right">
-                <div class="preview-container">
+                <div class="preview-container is-empty" id="print-preview-container">
                     <div class="preview-toolbar">
                         <span style="font-size:13px; font-weight:700;">👁️ 实时预览</span>
-                        <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
+                        <div class="preview-tools">
                             <button type="button" class="nav-btn" style="border:1px solid #cbd5e1; padding:2px 6px;" onclick="EnhanceEngine.rotate(-90)" title="逆时针旋转90度">↺ 左旋</button>
                             <button type="button" class="nav-btn" style="border:1px solid #cbd5e1; padding:2px 6px;" onclick="EnhanceEngine.rotate(90)" title="顺时针旋转90度">↻ 右旋</button>
                             <span style="display:inline-block; width:1px; height:12px; background:#cbd5e1; margin:0 2px;"></span>
@@ -251,7 +251,7 @@
                     <div class="card-title">📷 硬件扫描控制</div>
                     <div class="form-item" style="margin-bottom:10px;">
                         <label>扫描设备</label>
-                        <select id="scan-dev-select" class="form-ctrl"></select>
+                        <select id="scan-dev-select" class="form-ctrl"><option value="">未检测到扫描设备</option></select>
                     </div>
                     <div class="param-grid" style="margin-bottom:12px;">
                         <div class="form-item">
@@ -287,7 +287,7 @@
                 </div>
             </div>
             <div class="col-right">
-                <div class="preview-container">
+                <div class="preview-container is-empty" id="scan-preview-container">
                     <div class="preview-toolbar">
                         <span style="font-size:13px; font-weight:700;">👁️ 扫描实时预览视窗</span>
                     </div>
@@ -373,27 +373,27 @@
                 <!-- 硬件图像引擎状态卡片 -->
                 <div class="card-box" style="border:1px solid #bae6fd; background:#f0f9ff;">
                     <div class="card-title" style="color:#0369a1;">
-                        <span>⚡ 硬件级 OpenCV 图像增强引擎</span>
+                        <span>⚡ OpenCV 图像增强引擎</span>
                         <button type="button" class="nav-btn" style="padding:2px 8px; font-size:11px;" onclick="localStorage.clear(); sessionStorage.clear(); location.reload(true);">🧹 强制清缓存</button>
                     </div>
                     <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:6px; margin-bottom:10px;">
                         <div style="background:#fff; border:1px solid #e0f2fe; padding:8px; border-radius:4px; text-align:center;">
-                            <div style="font-size:10px; color:#64748b;">驱动内核</div>
-                            <b style="font-size:11px; color:#0284c7;">原生 cv2.so</b>
+                            <div style="font-size:10px; color:#64748b;">处理方式</div>
+                            <b style="font-size:11px; color:#0284c7;">本地 OpenCV</b>
                         </div>
                         <div style="background:#fff; border:1px solid #e0f2fe; padding:8px; border-radius:4px; text-align:center;">
-                            <div style="font-size:10px; color:#64748b;">透视拉平</div>
-                            <b style="font-size:11px; color:#10b981;">智能轮廓净边</b>
+                            <div style="font-size:10px; color:#64748b;">纸张检测</div>
+                            <b style="font-size:11px; color:#10b981;">轮廓切边+透视拉正</b>
                         </div>
                         <div style="background:#fff; border:1px solid #e0f2fe; padding:8px; border-radius:4px; text-align:center;">
-                            <div style="font-size:10px; color:#64748b;">单张耗时</div>
-                            <b id="diag-metric-speed" style="font-size:11px; color:#16a34a;">~150ms</b>
+                            <div style="font-size:10px; color:#64748b;">字体渲染</div>
+                            <b id="diag-metric-speed" style="font-size:11px; color:#16a34a;">笔画细净</b>
                         </div>
                     </div>
                     <div style="font-size:11px; color:#475569; line-height:1.6; background:#fff; padding:8px; border-radius:4px; border:1px solid #e0f2fe;">
-                        ✔ <b>纯白底</b>：大核高斯照度除法，消除泛黄与光照阴影<br>
-                        ✔ <b>文字防发虚</b>：形态学闭运算加粗，保留浅红题号与细虚线<br>
-                        ✔ <b>无黑边撕裂</b>：自适应白纸主体裁切，绝无三角黑块
+                        ✔ <b>切背景拉正</b>：检测纸张轮廓，切除桌面/花布并透视拉正；书页满幅时保内容不误裁<br>
+                        ✔ <b>白底净字</b>：光照校正消除泛黄与阴影，抑制背面透字<br>
+                        ✔ <b>笔画细净</b>：自适应阈值保留字形细节，密排字不粘连；原图失焦的笔画无法恢复
                     </div>
                 </div>
 
@@ -402,7 +402,7 @@
                         <span style="font-size:12px; font-weight:700; color:#38bdf8;">📟 系统诊断日志</span>
                         <button type="button" style="background:none; border:none; color:#94a3b8; font-size:11px; cursor:pointer;" onclick="document.getElementById('ai-diag-console').innerHTML=''">清屏</button>
                     </div>
-                    <div id="ai-diag-console"></div>
+                    <div id="ai-diag-console"><div id="diag-empty-tip" style="color:#64748b;">暂无日志</div></div>
                 </div>
             </div>
         </div>
@@ -445,7 +445,7 @@
                     </div>
                     <div class="form-item">
                         <label>授权码 / 专用密码</label>
-                        <input type="password" id="mail-pwd" name="password" class="form-ctrl" placeholder="16位授权码">
+                        <input type="password" id="mail-pwd" name="password" class="form-ctrl" placeholder="16位授权码" autocomplete="off">
                     </div>
                 </div>
 
@@ -467,7 +467,7 @@
                     </div>
                     <div class="form-item">
                         <label>PushPlus 微信通知 Token (选填)</label>
-                        <input type="text" id="mail-pushplus-token" name="pushplus_token" class="form-ctrl" placeholder="微信推送 Token">
+                        <input type="password" id="mail-pushplus-token" name="pushplus_token" class="form-ctrl" placeholder="微信推送 Token" autocomplete="off">
                     </div>
                 </div>
 
