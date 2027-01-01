@@ -12,6 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 UPLOAD_DIR = "/tmp/cups_web_uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+# 宽松像素上限：正常手机照片（含 48MP）远低于此值，只挡解压炸弹式超大图
+MAX_IMAGE_PIXELS = 100_000_000
+try:
+    from PIL import Image as _PILImage
+    _PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+except Exception:
+    pass
+
 # 限制工作线程池并发数为 2，防止 ARM 4 核设备由于密集调度引发高负载
 THREAD_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="CupsWorker")
 
@@ -26,9 +34,7 @@ def get_cups_env():
 class BaseHandler(tornado.web.RequestHandler):
     def set_default_headers(self):
         self.set_header("Content-Type", "application/json; charset=UTF-8")
-        self.set_header("Access-Control-Allow-Origin", "*")
-        self.set_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.set_header("Access-Control-Allow-Headers", "Content-Type, X-Requested-With")
+        # 控制台与接口同源，不需要 CORS 放行；不设 Allow-Origin 可挡跨站页面调用
 
     def options(self, *args, **kwargs):
         self.set_status(204)

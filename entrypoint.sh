@@ -88,9 +88,14 @@ chmod -R 777 /scans \
              /var/run/cups \
              /tmp/cups_web_uploads \
              /tmp/mail_print_tasks \
-             /opt/webapp/data \
              /opt/webapp/static \
              /opt/webapp/models 2>/dev/null || true
+
+# 邮箱配置目录含凭据：仅 root 服务可读写，配置文件 600（不要被上面的 777 覆盖）
+chmod 700 /opt/webapp/data 2>/dev/null || true
+if [ -f /opt/webapp/data/mail_config.json ]; then
+    chmod 600 /opt/webapp/data/mail_config.json 2>/dev/null || true
+fi
 
 if [ -f /opt/webapp/index.html ] && [ ! -f /opt/webapp/static/index.html ]; then
     cp -f /opt/webapp/index.html /opt/webapp/static/index.html 2>/dev/null || true
@@ -304,7 +309,12 @@ chmod -R 755 /usr/share/cups/templates /usr/share/cups/locale /usr/share/cups/do
 # ================= 9. 启动核心服务 =================
 echo ">>> [1/2] 启动 CUPS 核心引擎 (631)..."
 /usr/sbin/cupsd
-sleep 1
+
+# 等待 cupsd socket 就绪（最多约 15 秒），替代固定 sleep 1，慢设备上不误判
+for _ in $(seq 1 30); do
+    [ -S /run/cups/cups.sock ] && break
+    sleep 0.5
+done
 
 # 确保 socket 建立后权限放宽，避免后端 Tornado 无法通信
 chmod 777 /run/cups/cups.sock 2>/dev/null || true

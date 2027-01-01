@@ -9,7 +9,7 @@ import shutil
 import threading
 import subprocess
 import urllib.parse
-from handlers.base_handler import BaseHandler, UPLOAD_DIR
+from handlers.base_handler import BaseHandler, UPLOAD_DIR, get_cups_env
 
 IGNORED_BACKENDS = {
     "beh", "ipps", "https", "http", "ipp", "socket", "lpd", 
@@ -17,13 +17,6 @@ IGNORED_BACKENDS = {
 }
 
 MODEL_DIR = "/usr/share/cups/model"
-
-def get_cups_env():
-    env = os.environ.copy()
-    env["CUPS_SERVER"] = "127.0.0.1:631"
-    env["LANG"] = "C"
-    env["LC_ALL"] = "C"
-    return env
 
 def perform_cleanup():
     try:

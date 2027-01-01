@@ -7,7 +7,13 @@ import re
 import uuid
 import subprocess
 from PIL import Image
-from handlers.base_handler import BaseHandler, UPLOAD_DIR, get_cups_env
+from handlers.base_handler import BaseHandler, UPLOAD_DIR, get_cups_env, MAX_IMAGE_PIXELS
+
+def open_idcard_image(body):
+    with Image.open(io.BytesIO(body)) as img:
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            raise ValueError("图片尺寸过大")
+        return img.convert("RGB")
 
 def crop_to_idcard_ratio(img):
     w, h = img.size
@@ -53,19 +59,19 @@ class IDCardHandler(BaseHandler):
             card_w, card_h = 1010, 638
 
             if total_persons == 1:
-                img_f = crop_to_idcard_ratio(Image.open(io.BytesIO(front_files[0]["body"])).convert("RGB"))
+                img_f = crop_to_idcard_ratio(open_idcard_image(front_files[0]["body"]))
                 rf = img_f.resize((card_w, card_h), Image.Resampling.BICUBIC)
                 canvas.paste(rf, ((2480 - card_w) // 2, 700))
 
-                img_b = crop_to_idcard_ratio(Image.open(io.BytesIO(back_files[0]["body"])).convert("RGB"))
+                img_b = crop_to_idcard_ratio(open_idcard_image(back_files[0]["body"]))
                 rb = img_b.resize((card_w, card_h), Image.Resampling.BICUBIC)
                 canvas.paste(rb, ((2480 - card_w) // 2, 1900))
             else:
                 gap_y = 3508 // (total_persons + 1)
                 for idx in range(total_persons):
-                    img_f = crop_to_idcard_ratio(Image.open(io.BytesIO(front_files[idx]["body"])).convert("RGB"))
+                    img_f = crop_to_idcard_ratio(open_idcard_image(front_files[idx]["body"]))
                     rf = img_f.resize((960, 606), Image.Resampling.BICUBIC)
-                    img_b = crop_to_idcard_ratio(Image.open(io.BytesIO(back_files[idx]["body"])).convert("RGB"))
+                    img_b = crop_to_idcard_ratio(open_idcard_image(back_files[idx]["body"]))
                     rb = img_b.resize((960, 606), Image.Resampling.BICUBIC)
                     pos_y = int((idx + 0.5) * gap_y)
                     canvas.paste(rf, (180, pos_y))

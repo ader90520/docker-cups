@@ -3,6 +3,15 @@
  * 具备功能：灰度实时修复、强力清除缓存档位切换、流式出纸、大屏自适应渲染
  */
 
+// 把动态文本以 textContent 方式写入带颜色的 span，避免服务端 msg 被当 HTML 解析
+function setColoredText(el, text, color) {
+    el.textContent = "";
+    const span = document.createElement("span");
+    span.style.color = color;
+    span.textContent = text;
+    el.appendChild(span);
+}
+
 function logToConsole(msg, level = "info") {
     const consoleBox = document.getElementById("ai-diag-console");
     if (!consoleBox) return;
@@ -14,7 +23,15 @@ function logToConsole(msg, level = "info") {
 
     const row = document.createElement("div");
     row.style.marginBottom = "3px";
-    row.innerHTML = `<span style="color:#64748b;">[${time}]</span> <span style="color:${color};">${msg}</span>`;
+    const timeSpan = document.createElement("span");
+    timeSpan.style.color = "#64748b";
+    timeSpan.textContent = `[${time}]`;
+    const msgSpan = document.createElement("span");
+    msgSpan.style.color = color;
+    msgSpan.textContent = msg;
+    row.appendChild(timeSpan);
+    row.appendChild(document.createTextNode(" "));
+    row.appendChild(msgSpan);
     consoleBox.appendChild(row);
     consoleBox.scrollTop = consoleBox.scrollHeight;
 }
@@ -569,14 +586,14 @@ window.PrintManager = {
                 const resp = await fetch("/api/print", { method: "POST", body: fd });
                 const res = await resp.json();
                 if (res.success) {
-                    alertBox.innerHTML = `<span style="color:#10b981;">✔ ${res.msg}</span>`;
+                    setColoredText(alertBox, `✔ ${res.msg}`, "#10b981");
                     logToConsole(`✔ 身份证下发成功: ${res.job || ''}`, "success");
                     IdCardManager.clearAll();
                 } else {
-                    alertBox.innerHTML = `<span style="color:#ef4444;">❌ 失败: ${res.msg}</span>`;
+                    setColoredText(alertBox, `❌ 失败: ${res.msg}`, "#ef4444");
                 }
             } catch (err) {
-                alertBox.innerHTML = `<span style="color:#ef4444;">网络异常: ${err.message}</span>`;
+                setColoredText(alertBox, `网络异常: ${err.message}`, "#ef4444");
             } finally {
                 btn.disabled = false;
                 btn.innerText = "🖨️ 提交打印";
@@ -614,14 +631,14 @@ window.PrintManager = {
                 const resp = await fetch("/api/print", { method: "POST", body: fd });
                 const res = await resp.json();
                 if (res.success) {
-                    alertBox.innerHTML = `<span style="color:#10b981;">✔ ${res.msg}</span>`;
+                    setColoredText(alertBox, `✔ ${res.msg}`, "#10b981");
                     logToConsole(`✔ 拼版打印成功派发`, "success");
                     this.clearFiles();
                 } else {
-                    alertBox.innerHTML = `<span style="color:#ef4444;">❌ 失败: ${res.msg}</span>`;
+                    setColoredText(alertBox, `❌ 失败: ${res.msg}`, "#ef4444");
                 }
             } catch (err) {
-                alertBox.innerHTML = `<span style="color:#ef4444;">网络异常: ${err.message}</span>`;
+                setColoredText(alertBox, `网络异常: ${err.message}`, "#ef4444");
             } finally {
                 this.isPrinting = false;
                 btn.disabled = false;
@@ -681,11 +698,11 @@ window.PrintManager = {
         btn.innerText = "🖨️ 提交打印";
 
         if (errorCount === 0) {
-            alertBox.innerHTML = `<span style="color:#10b981;">✔ 全部 ${successCount} 份文件已打印下发，任务列表已自动清空！</span>`;
+            setColoredText(alertBox, `✔ 全部 ${successCount} 份文件已打印下发，任务列表已自动清空！`, "#10b981");
             logToConsole(`✔ 批量打印圆满完成！共 ${successCount} 张`, "success");
             this.clearFiles();
         } else {
-            alertBox.innerHTML = `<span style="color:#eab308;">⚠️ 打印完成: 成功 ${successCount} 张，失败 ${errorCount} 张</span>`;
+            setColoredText(alertBox, `⚠️ 打印完成: 成功 ${successCount} 张，失败 ${errorCount} 张`, "#eab308");
         }
     }
 };
@@ -989,16 +1006,16 @@ window.ScanService = {
             const resp = await fetch("/api/scan", { method: "POST", body: fd });
             const res = await resp.json();
             if (res.success) {
-                alertBox.innerHTML = `<span style="color:#10b981;">✔ ${res.msg}</span>`;
+                setColoredText(alertBox, `✔ ${res.msg}`, "#10b981");
                 this.viewScan(res.data.url);
                 this.loadScanList();
                 logToConsole("✔ 扫描作业成功完成", "success");
             } else {
-                alertBox.innerHTML = `<span style="color:#ef4444;">❌ 扫描失败: ${res.msg}</span>`;
+                setColoredText(alertBox, `❌ 扫描失败: ${res.msg}`, "#ef4444");
                 logToConsole(`扫描错误: ${res.msg}`, "error");
             }
         } catch (e) {
-            alertBox.innerHTML = `<span style="color:#ef4444;">通讯异常: ${e.message}</span>`;
+            setColoredText(alertBox, `通讯异常: ${e.message}`, "#ef4444");
         } finally {
             btn.disabled = false;
             btn.innerText = "📷 启动硬件扫描并呈现图像";
@@ -1297,7 +1314,7 @@ window.DashboardService = {
         try {
             const resp = await fetch("/api/printer_admin", { method: "POST", body: fd });
             const res = await resp.json();
-            if (alertBox) alertBox.innerHTML = `<span style="color:${res.success ? '#10b981' : '#ef4444'};">${res.msg}</span>`;
+            if (alertBox) setColoredText(alertBox, res.msg, res.success ? "#10b981" : "#ef4444");
             logToConsole(res.msg, res.success ? "success" : "error");
             if (res.success) {
                 this.loadPrinters(true);
@@ -1389,10 +1406,10 @@ window.MailService = {
         try {
             const resp = await fetch("/api/mail_config", { method: "POST", body: fd });
             const res = await resp.json();
-            if (alertBox) alertBox.innerHTML = `<span style="color:${res.success ? '#10b981' : '#ef4444'};">${res.msg}</span>`;
+            if (alertBox) setColoredText(alertBox, res.msg, res.success ? "#10b981" : "#ef4444");
             logToConsole(`云邮箱配置更新: ${res.msg}`, res.success ? "success" : "error");
         } catch (e) {
-            if (alertBox) alertBox.innerHTML = `<span style="color:#ef4444;">保存失败: ${e.message}</span>`;
+            if (alertBox) setColoredText(alertBox, `保存失败: ${e.message}`, "#ef4444");
         }
     }
 };

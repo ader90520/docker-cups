@@ -6,18 +6,10 @@ import re
 import glob
 import time
 import subprocess
-from handlers.base_handler import BaseHandler
+from handlers.base_handler import BaseHandler, get_cups_env
 
 CUPS_PPD_DIR = "/etc/cups/ppd"
 DIAG_CACHE = {"data": [], "last_time": 0}
-
-def get_cups_env():
-    env = os.environ.copy()
-    # 优先使用本地回环 TCP 端口 631，彻底杜绝 Unix Socket 权限与断开冲突
-    env["CUPS_SERVER"] = "127.0.0.1:631"
-    env["LANG"] = "C"
-    env["LC_ALL"] = "C"
-    return env
 
 def run_cmd(cmd, env=None, timeout=3):
     if env is None:
