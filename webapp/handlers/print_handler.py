@@ -6,17 +6,10 @@ import re
 import io
 import time
 import uuid
-import subprocess
-import numpy as np
 from PIL import Image
-from handlers.base_handler import BaseHandler, UPLOAD_DIR, get_cups_env
-
-HAVE_OPENCV = False
-try:
-    import cv2
-    HAVE_OPENCV = True
-except Exception:
-    HAVE_OPENCV = False
+from handlers.base_handler import BaseHandler, UPLOAD_DIR, MAX_IMAGE_PIXELS
+# 保持原导入路径可用（mail_handler 从本模块导入 process_image_fast_enhance）
+from handlers.image_enhance import process_image_fast_enhance
 
 def ensure_upload_dir():
     try:
@@ -24,157 +17,6 @@ def ensure_upload_dir():
             os.makedirs(UPLOAD_DIR, mode=0o777, exist_ok=True)
     except Exception as e:
         print(f"[UploadDir] 创建目录失败: {e}", flush=True)
-
-def detect_and_crop_paper_content(img):
-    """打印端切边：基于亮度投影彻底切除非纸面杂质"""
-    if img is None:
-        return img
-
-    h, w = img.shape[:2]
-    scale = 300.0 / max(h, w)
-    small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-
-    row_means = np.mean(gray, axis=1)
-    mid_brightness = np.median(row_means)
-    thresh_val = max(55.0, mid_brightness * 0.65)
-
-    top = 0
-    for r in range(len(row_means)):
-        if row_means[r] >= thresh_val:
-            top = r
-            break
-
-    bottom = len(row_means) - 1
-    for r in range(len(row_means) - 1, -1, -1):
-        if row_means[r] >= thresh_val:
-            bottom = r
-            break
-
-    col_means = np.mean(gray, axis=0)
-    left = 0
-    for c in range(len(col_means)):
-        if col_means[c] >= thresh_val:
-            left = c
-            break
-
-    right = len(col_means) - 1
-    for c in range(len(col_means) - 1, -1, -1):
-        if col_means[c] >= thresh_val:
-            right = c
-            break
-
-    y1 = int(top / scale)
-    y2 = int(bottom / scale)
-    x1 = int(left / scale)
-    x2 = int(right / scale)
-
-    if (y2 - y1) < h * 0.5 or (x2 - x1) < w * 0.5:
-        pad_x, pad_y = int(w * 0.015), int(h * 0.015)
-        y1, y2, x1, x2 = pad_y, h - pad_y, pad_x, w - pad_x
-
-    y1 = min(h - 10, y1 + 4)
-    y2 = max(y1 + 10, y2 - 4)
-    x1 = min(w - 10, x1 + 4)
-    x2 = max(x1 + 10, x2 - 4)
-
-    cropped = img[y1:y2, x1:x2]
-    return cv2.copyMakeBorder(cropped, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=[255, 255, 255])
-
-def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
-    """
-    出纸端断笔桥接发实与反虚锐化：
-    横纵微线性闭运算修补断线，不加粗字形，保持苗条清晰
-    """
-    k_h = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 1))
-    k_v = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 2))
-    healed_h = cv2.morphologyEx(gray_u8, cv2.MORPH_CLOSE, k_h)
-    healed_v = cv2.morphologyEx(gray_u8, cv2.MORPH_CLOSE, k_v)
-    healed = np.minimum(healed_h, healed_v)
-
-    blend_ratio = 0.75 if density == "ultra" else (0.55 if density == "dark" else 0.30)
-    merged = cv2.addWeighted(healed, blend_ratio, gray_u8, 1.0 - blend_ratio, 0)
-
-    blur = cv2.GaussianBlur(merged, (0, 0), 1.0)
-    crisp = cv2.addWeighted(merged, 1.25, blur, -0.25, 0)
-    return crisp
-
-def render_vector_like_document(img, is_color=False, density="dark"):
-    h, w = img.shape[:2]
-
-    tiny_scale = 320.0 / max(h, w)
-    tiny_img = cv2.resize(img, (int(w * tiny_scale), int(h * tiny_scale)), interpolation=cv2.INTER_NEAREST)
-    bg_tiny = cv2.GaussianBlur(tiny_img, (0, 0), sigmaX=8, sigmaY=8)
-    bg = cv2.resize(bg_tiny, (w, h), interpolation=cv2.INTER_LINEAR)
-
-    norm = cv2.divide(img, bg, scale=255)
-
-    if not is_color:
-        gray = np.min(norm, axis=2)
-        healed_gray = heal_broken_strokes_and_sharpen(gray, density=density).astype(np.float32)
-
-        if density == "ultra":
-            bp = 50.0
-            wp = 195.0
-            gamma = 0.78
-        elif density == "normal":
-            bp = 20.0
-            wp = 215.0
-            gamma = 1.00
-        else:  # dark (推荐)
-            bp = 35.0
-            wp = 205.0
-            gamma = 0.88
-
-        stretched = np.clip((healed_gray - bp) / (wp - bp), 0.0, 1.0)
-        v_out = np.power(stretched, gamma) * 255.0
-        result = np.clip(v_out, 0, 255).astype(np.uint8)
-        result[result >= 235] = 255
-
-        return cv2.cvtColor(result, cv2.COLOR_GRAY2BGR)
-    else:
-        hsv = cv2.cvtColor(norm, cv2.COLOR_BGR2HSV).astype(np.float32)
-        s = hsv[:, :, 1]
-        v = hsv[:, :, 2]
-
-        color_mask = (s > 15) & (v > 35)
-        hsv[:, :, 1] = np.where(color_mask, np.clip(s * 1.25, 0, 255), s)
-        v_stretched = np.clip((v - 25.0) / (210.0 - 25.0) * 255.0, 0, 255)
-        hsv[:, :, 2] = np.where(color_mask, v, v_stretched)
-
-        result = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-        gray_chk = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)
-        result[gray_chk >= 235] = [255, 255, 255]
-        return result
-
-def process_image_fast_enhance(in_path, out_path, color_mode="monochrome", density="dark"):
-    if not HAVE_OPENCV:
-        return False
-
-    try:
-        raw_img = cv2.imread(in_path, cv2.IMREAD_COLOR)
-        if raw_img is None:
-            return False
-
-        # 1. 投影切边消除暗边
-        img = detect_and_crop_paper_content(raw_img)
-        h, w = img.shape[:2]
-
-        # 2. 原生保持 2600px 渲染尺寸，不额外缩放
-        max_dim = max(h, w)
-        if max_dim > 2600:
-            scale = 2600.0 / max_dim
-            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-
-        is_color = (str(color_mode).strip().lower() == "color")
-        result = render_vector_like_document(img, is_color=is_color, density=density)
-
-        # 3. 无损 PNG 交付 CUPS
-        cv2.imwrite(out_path, result)
-        return True
-    except Exception as e:
-        print(f"[FastEnhance] 出纸增强异常: {e}", flush=True)
-        return False
 
 def clean_old_tmp_files(upload_dir, max_age=60):
     try:
@@ -253,7 +95,10 @@ class PrintHandler(BaseHandler):
                 for f_item in files:
                     ext = os.path.splitext(f_item["filename"])[-1].lower()
                     if ext in [".jpg", ".jpeg", ".png", ".bmp", ".webp"]:
-                        im = Image.open(io.BytesIO(f_item["body"])).convert("RGB")
+                        with Image.open(io.BytesIO(f_item["body"])) as _im:
+                            if _im.width * _im.height > MAX_IMAGE_PIXELS:
+                                continue
+                            im = _im.convert("RGB")
                         imgs.append(im)
 
                 if imgs:

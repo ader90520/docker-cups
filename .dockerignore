@@ -1,0 +1,9 @@
+# 构建上下文瘦身。注意：modules/（含 slim 版需要的 cv2.so）、webapp/、i18/、entrypoint.sh
+# 都是 Dockerfile 的 COPY 来源，绝不能排除。
+.git
+.github
+host
+README.md
+**/__pycache__
+**/*.pyc
+.DS_Store

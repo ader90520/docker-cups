@@ -105,9 +105,12 @@ RUN find /opt/modules/ /opt/webapp/ /entrypoint.sh -type f -exec dos2unix {} + 2
     && ln -sf /usr/share/cups/doc-root/index.html /usr/share/cups/doc-root/index.html.zh 2>/dev/null || true \
     && ln -sf /usr/share/cups/doc-root/index.html /usr/share/cups/doc-root/index.html.zh_CN 2>/dev/null || true \
     && chmod -R 755 /usr/share/cups/templates/zh* /usr/share/cups/locale/zh* 2>/dev/null || true \
-    && chmod -R 777 /scans /opt/webapp/data /opt/webapp/static /opt/webapp/models /tmp/mail_print_tasks /tmp/cups_web_uploads /var/lock/sane /var/run/dbus \
+    && chmod -R 777 /scans /opt/webapp/static /opt/webapp/models /tmp/mail_print_tasks /tmp/cups_web_uploads /var/lock/sane /var/run/dbus \
+    && chmod 700 /opt/webapp/data \
     && chmod 700 /etc/cups/ssl \
     && rm -rf /tmp/* /root/.cache /var/tmp/* /opt/modules/*.run /opt/modules/*.tar*
 
 EXPOSE 631 8088
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+    CMD curl -fs http://127.0.0.1:8088/ >/dev/null && curl -fs http://127.0.0.1:631/ >/dev/null
 ENTRYPOINT ["/entrypoint.sh"]

@@ -426,20 +426,20 @@ window.DocAI = {
                 if (typeof logToConsole === 'function') {
                     logToConsole(`✔ ${res.msg}`, "success");
                 }
-                if (alertBox) alertBox.innerHTML = `<span style="color:#10b981;">✔ ${res.msg}</span>`;
+                if (alertBox) setColoredText(alertBox, `✔ ${res.msg}`, "#10b981");
                 this.fetchDeployedModels();
                 this.init();
             } else {
                 if (typeof logToConsole === 'function') {
                     logToConsole(`模型部署拒绝: ${res.msg}`, "error");
                 }
-                if (alertBox) alertBox.innerHTML = `<span style="color:#ef4444;">${res.msg}</span>`;
+                if (alertBox) setColoredText(alertBox, `${res.msg}`, "#ef4444");
             }
         } catch (e) {
             if (typeof logToConsole === 'function') {
                 logToConsole(`模型写入异常: ${e.message}`, "error");
             }
-            if (alertBox) alertBox.innerHTML = `<span style="color:#ef4444;">传输异常: ${e.message}</span>`;
+            if (alertBox) setColoredText(alertBox, `传输异常: ${e.message}`, "#ef4444");
         }
     },
 

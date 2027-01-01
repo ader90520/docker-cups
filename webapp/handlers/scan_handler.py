@@ -6,7 +6,7 @@ import re
 import time
 import threading
 import subprocess
-from handlers.base_handler import BaseHandler
+from handlers.base_handler import BaseHandler, get_cups_env
 
 SCANS_DIR = "/scans"
 os.makedirs(SCANS_DIR, exist_ok=True)
@@ -109,6 +109,22 @@ def validate_safe_file_path(filename):
         return None
     return full_path
 
+def run_scanimage_to_file(cmd, out_path, env, timeout=60):
+    """运行 scanimage 并把 stdout 写到 out_path；超时先 kill+wait 回收子进程再抛出 TimeoutExpired，
+    避免残留进程占着扫描设备、与下一次扫描撞车。"""
+    with open(out_path, "wb") as f_out:
+        p = subprocess.Popen(cmd, stdout=f_out, stderr=subprocess.PIPE, env=env)
+        try:
+            _, stderr_data = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            raise
+    return p.returncode, stderr_data
+
 class ScanProbeHandler(BaseHandler):
     def get(self):
         devices, diags, usb_status = enumerate_all_scanners()
@@ -168,11 +184,9 @@ class ScanHandler(BaseHandler):
             is_success = False
             last_err = ""
             try:
-                with open(final_jpg, "wb") as f_out:
-                    p = subprocess.Popen(cmd_jpeg, stdout=f_out, stderr=subprocess.PIPE, env=env)
-                    _, stderr_data = p.communicate(timeout=60)
+                returncode, stderr_data = run_scanimage_to_file(cmd_jpeg, final_jpg, env, timeout=60)
 
-                if p.returncode == 0 and os.path.exists(final_jpg) and os.path.getsize(final_jpg) > 0:
+                if returncode == 0 and os.path.exists(final_jpg) and os.path.getsize(final_jpg) > 0:
                     is_success = True
                 else:
                     last_err = stderr_data.decode("utf-8", errors="ignore").strip()
@@ -194,11 +208,9 @@ class ScanHandler(BaseHandler):
                     "--format=pnm"
                 ]
                 try:
-                    with open(temp_pnm, "wb") as f_out:
-                        p = subprocess.Popen(cmd_pnm, stdout=f_out, stderr=subprocess.PIPE, env=env)
-                        _, stderr_data = p.communicate(timeout=60)
+                    returncode, stderr_data = run_scanimage_to_file(cmd_pnm, temp_pnm, env, timeout=60)
 
-                    if p.returncode == 0 and os.path.exists(temp_pnm) and os.path.getsize(temp_pnm) > 0:
+                    if returncode == 0 and os.path.exists(temp_pnm) and os.path.getsize(temp_pnm) > 0:
                         try:
                             subprocess.run(["convert", temp_pnm, "-quality", "95", final_jpg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
                         except Exception:
@@ -292,10 +304,7 @@ class ScanPrintHandler(BaseHandler):
             except ValueError:
                 copies_int = 1
 
-            # 核心纠偏：统一改用 127.0.0.1:631，彻底杜绝 Unix Socket 权限断开
-            env = os.environ.copy()
-            env["CUPS_SERVER"] = "127.0.0.1:631"
-            env["LANG"] = "C"
+            env = get_cups_env()
 
             if not printer:
                 res_d = subprocess.run(["lpstat", "-d"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)

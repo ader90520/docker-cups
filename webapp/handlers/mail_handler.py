@@ -21,13 +21,37 @@ from handlers.print_handler import process_image_fast_enhance
 
 DATA_DIR = "/opt/webapp/data"
 CONFIG_FILE = os.path.join(DATA_DIR, "mail_config.json")
+MASKED_SECRET = "******"
+# 宽松附件上限：正常邮件附件远低于此值，只挡超大附件把设备内存/磁盘打爆
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 mail_wake_event = threading.Event()
 
 def ensure_config_dir():
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+        # 配置目录含邮箱凭据，收紧为仅属主（root 服务）可读写
+        os.chmod(DATA_DIR, 0o700)
     except Exception as e:
         print(f"[MailConfig] 目录初始化异常: {e}", flush=True)
+
+def is_sender_allowed(clean_from_addr, whitelist):
+    """白名单匹配：条目为完整邮箱时精确匹配；为域名或 @域名 时只匹配该域名。
+    无有效条目时不拦截（保持原行为）。"""
+    addr = (clean_from_addr or "").strip().lower()
+    entries = [w.strip().lower() for w in (whitelist or "").split(",") if w.strip()]
+    if not entries:
+        return True
+    for w in entries:
+        if w.startswith("@"):
+            if addr.endswith(w):
+                return True
+        elif "@" in w:
+            if addr == w:
+                return True
+        else:
+            if addr.endswith("@" + w):
+                return True
+    return False
 
 def load_mail_config():
     ensure_config_dir()
@@ -63,7 +87,7 @@ def save_mail_config(cfg):
             f.flush()
 
         try:
-            os.chmod(CONFIG_FILE, 0o666)
+            os.chmod(CONFIG_FILE, 0o600)
         except Exception:
             pass
 
@@ -78,7 +102,7 @@ def push_wechat_notice(token, title, content):
     if not token:
         return
     try:
-        url = "http://www.pushplus.plus/send"
+        url = "https://www.pushplus.plus/send"
         data = json.dumps({
             "token": token,
             "title": title,
@@ -277,12 +301,10 @@ def mail_polling_worker():
                             clean_from_addr = clean_from_addr.lower().strip()
 
                             whitelist = cfg.get("whitelist", "").strip()
-                            if whitelist:
-                                allowed_list = [w.strip().lower() for w in whitelist.split(",") if w.strip()]
-                                if allowed_list and not any(clean_from_addr == w or clean_from_addr.endswith("@" + w) or clean_from_addr.endswith(w) for w in allowed_list):
-                                    print(f"[MailWorker] 拦截未授权发件人: {clean_from_addr}", flush=True)
-                                    conn.store(num, "+FLAGS", "\\Seen")
-                                    continue
+                            if whitelist and not is_sender_allowed(clean_from_addr, whitelist):
+                                print(f"[MailWorker] 拦截未授权发件人: {clean_from_addr}", flush=True)
+                                conn.store(num, "+FLAGS", "\\Seen")
+                                continue
 
                             subject = decode_header_safely(msg.get("Subject", ""))
                             keyword = cfg.get("keyword", "").strip()
@@ -309,6 +331,9 @@ def mail_polling_worker():
                                     save_path = os.path.join(UPLOAD_DIR, safe_name)
 
                                     payload = part.get_payload(decode=True)
+                                    if payload and len(payload) > MAX_ATTACHMENT_BYTES:
+                                        print(f"[MailWorker] 附件过大已跳过: {clean_fname} ({len(payload)} bytes)", flush=True)
+                                        payload = None
                                     if payload:
                                         with open(save_path, "wb") as f:
                                             f.write(payload)
@@ -351,7 +376,9 @@ class MailConfigHandler(BaseHandler):
         cfg = load_mail_config()
         safe_cfg = cfg.copy()
         if safe_cfg.get("password"):
-            safe_cfg["password"] = "******"
+            safe_cfg["password"] = MASKED_SECRET
+        if safe_cfg.get("pushplus_token"):
+            safe_cfg["pushplus_token"] = MASKED_SECRET
         self.write_json(True, "", data=safe_cfg)
 
     def post(self):
@@ -384,6 +411,8 @@ class MailConfigHandler(BaseHandler):
             old_cfg = load_mail_config()
             if password == "******" or not password:
                 password = old_cfg.get("password", "")
+            if pushplus_token == MASKED_SECRET:
+                pushplus_token = old_cfg.get("pushplus_token", "")
 
             if not default_printer:
                 default_printer = old_cfg.get("default_printer", "")
