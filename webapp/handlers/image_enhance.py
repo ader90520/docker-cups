@@ -473,6 +473,33 @@ def detect_and_crop_paper_content(img, border=12):
     return _projection_crop(img, border=border)
 
 
+def _stroke_sharpen_delta(gray_f32, amount_small, amount_mid):
+    """笔画加权双层 unsharp 的增量（只算增量，调用方加到各通道保色相）。
+
+    小半径（sigma 0.8）收紧笔画边缘，中半径（sigma 2.4）提局部反差；
+    权重随像素变暗而增大——白底/亮区几乎不锐，透字和噪点不会被锐出来；
+    正增量（笔画旁的亮过冲=白边光晕）只保留 22%，负增量（笔画压黑）全量，
+    所以能用比普通 unsharp 大得多的量而不出光晕、不粘连。
+    """
+    detail = (amount_small * (gray_f32 - cv2.GaussianBlur(gray_f32, (0, 0), 0.8))
+              + amount_mid * (gray_f32 - cv2.GaussianBlur(gray_f32, (0, 0), 2.4)))
+    detail = np.where(detail > 0, detail * 0.22, detail)
+    # 门槛抬到 215：背面透字约 200 灰度权重只剩三成，不会被锐出来
+    weight = np.clip((215.0 - gray_f32) / 80.0, 0, 1) ** 0.7
+    return detail * weight
+
+
+def _blacken_curve_bgr(img, gamma):
+    """黑度曲线：低饱和区（正文笔画）中间调压黑、黑度足；
+    高饱和彩色插图只轻微压，避免发脏。白底（v=255）曲线不动。"""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+    s, v = hsv[:, :, 1], hsv[:, :, 2]
+    curved = 255.0 * (v / 255.0) ** gamma
+    t = np.clip((55.0 - s) / 40.0, 0, 1)
+    hsv[:, :, 2] = v * (1.0 - t) + curved * t
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
 def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
     """
     专治原图发虚、断笔、浅灰断线：
@@ -492,10 +519,19 @@ def heal_broken_strokes_and_sharpen(gray_u8, density="dark"):
     blend_ratio = 0.75 if density == "ultra" else (0.55 if density == "dark" else 0.30)
     merged = cv2.addWeighted(healed, blend_ratio, gray_u8, 1.0 - blend_ratio, 0)
 
-    # 3. 轻度高频边缘收紧（Unsharp Mask），消除拍摄失焦带来的发虚雾感
-    blur = cv2.GaussianBlur(merged, (0, 0), 1.1)
-    crisp = cv2.addWeighted(merged, 1.45, blur, -0.45, 0)
-    return crisp
+    # 3. 笔画加权双层锐化 + 黑度曲线：边缘收紧、灰笔画压实黑，
+    #    白底不锐不出光晕（见 _stroke_sharpen_delta）
+    # 黑白渲染本身已近二值化，量比彩色路径小一档，防密排小字粘连
+    if density == "ultra":
+        a_small, a_mid, gamma = 1.05, 0.50, 1.25
+    elif density == "normal":
+        a_small, a_mid, gamma = 0.65, 0.30, 1.10
+    else:  # dark
+        a_small, a_mid, gamma = 0.85, 0.42, 1.18
+    gray_f = merged.astype(np.float32)
+    crisp = np.clip(gray_f + _stroke_sharpen_delta(gray_f, a_small, a_mid), 0, 255)
+    crisp = 255.0 * (crisp / 255.0) ** gamma
+    return crisp.astype(np.uint8)
 
 
 def render_vector_like_document(img, is_color=False, density="dark"):
@@ -558,11 +594,20 @@ def render_vector_like_document(img, is_color=False, density="dark"):
         hsv[:, :, 2] = np.where(color_mask, v, v_stretched)
 
         result = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-        # 锐化：彩色路径此前无锐化，字体发虚；unsharp 后再把近白底压纯白去光晕
-        blur = cv2.GaussianBlur(result, (0, 0), 1.2)
-        result = cv2.addWeighted(result, 1.5, blur, -0.5, 0)
+        # 黑度曲线 + 笔画加权双层锐化：正文笔画压实黑、边缘收紧，
+        # 增量同加三通道保色相，亮区不锐防光晕/透字被锐出
+        if density == "ultra":
+            a_small, a_mid, gamma = 1.35, 0.70, 1.36
+        elif density == "normal":
+            a_small, a_mid, gamma = 0.90, 0.42, 1.18
+        else:  # dark
+            a_small, a_mid, gamma = 1.15, 0.58, 1.28
+        result = _blacken_curve_bgr(result, gamma)
+        gray_f = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        delta = _stroke_sharpen_delta(gray_f, a_small, a_mid)
+        result = np.clip(result.astype(np.float32) + delta[:, :, None], 0, 255).astype(np.uint8)
         gray_chk = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)
-        result[gray_chk >= 238] = [255, 255, 255]
+        result[gray_chk >= 240] = [255, 255, 255]
         return result
 
 
