@@ -12,9 +12,16 @@ function setColoredText(el, text, color) {
     el.appendChild(span);
 }
 
+function setPreviewEmpty(containerId, empty) {
+    const box = document.getElementById(containerId);
+    if (box) box.classList.toggle("is-empty", !!empty);
+}
+
 function logToConsole(msg, level = "info") {
     const consoleBox = document.getElementById("ai-diag-console");
     if (!consoleBox) return;
+    const emptyTip = document.getElementById("diag-empty-tip");
+    if (emptyTip) emptyTip.remove();
     const time = new Date().toTimeString().split(' ')[0];
     let color = "#38bdf8";
     if (level === "error") color = "#f87171";
@@ -136,6 +143,7 @@ window.EnhanceEngine = {
 
         const tip = document.getElementById("viewport-empty-tip");
         if (tip) tip.style.display = "none";
+        setPreviewEmpty("print-preview-container", false);
 
         const media = (document.getElementById("p-media")?.value || "A4").toUpperCase();
         const orientation = PrintManager.orientation;
@@ -369,8 +377,8 @@ window.PrintManager = {
 
     // 核心修复：浓黑度变更时彻底粉碎缓存，实现瞬时重新请求与刷新
     onDensityChange: function() {
-        const d = document.getElementById("p-density")?.value || "dark";
-        logToConsole(`文字浓黑度切换为: ${d === 'ultra' ? '极度深黑' : (d === 'dark' ? '浓黑加粗' : '标准清晰')}`);
+        const d = document.getElementById("p-density")?.value || "normal";
+        logToConsole(`文字清晰度切换为: ${d === 'ultra' ? '超浓黑' : (d === 'dark' ? '浓黑' : '细净清晰')}`);
         
         if (EnhanceEngine.currentRawImage) {
             delete EnhanceEngine.currentRawImage._enhancedMono;
@@ -410,7 +418,7 @@ window.PrintManager = {
         const fd = new FormData();
         fd.append("file", file);
         fd.append("color_mode", mode);
-        const density = document.getElementById("p-density")?.value || "dark";
+        const density = document.getElementById("p-density")?.value || "normal";
         fd.append("density", density);
 
         const resp = await fetch("/api/preview/enhance?t=" + Date.now(), { method: "POST", body: fd });
@@ -547,6 +555,7 @@ window.PrintManager = {
         }
         const tip = document.getElementById("viewport-empty-tip");
         if (tip) tip.style.display = "block";
+        setPreviewEmpty("print-preview-container", true);
     },
 
     submitJob: async function() {
@@ -565,7 +574,7 @@ window.PrintManager = {
         const duplex = document.getElementById("p-duplex")?.value || "none";
         const media = document.getElementById("p-media")?.value || "A4";
         const enhance = document.getElementById("p-enhance")?.value || "false";
-        const density = document.getElementById("p-density")?.value || "dark";
+        const density = document.getElementById("p-density")?.value || "normal";
         const pageRanges = document.getElementById("p-page-ranges")?.value || "";
         const isMultiMerge = this.isMultiMergeEnabled();
         const rotation = EnhanceEngine.rotationDeg;
@@ -784,6 +793,7 @@ window.IdCardManager = {
         }
         const tip = document.getElementById("viewport-empty-tip");
         if (tip) tip.style.display = "block";
+        setPreviewEmpty("print-preview-container", true);
     },
 
     bindBoxEvents: function(idx) {
@@ -826,6 +836,7 @@ window.IdCardManager = {
 
         const tip = document.getElementById("viewport-empty-tip");
         if (tip) tip.style.display = "none";
+        setPreviewEmpty("print-preview-container", false);
 
         canvas.width = 1654;
         canvas.height = 2338;
@@ -893,7 +904,7 @@ window.ScanService = {
             select.innerHTML = "";
             const devs = res.data?.devices || [];
             if (devs.length === 0) {
-                select.innerHTML = '<option value="">未发现扫描仪</option>';
+                select.innerHTML = '<option value="">未检测到扫描设备</option>';
                 return;
             }
             devs.forEach(d => {
@@ -903,6 +914,7 @@ window.ScanService = {
                 select.appendChild(opt);
             });
         } catch (e) {
+            if (select) select.innerHTML = '<option value="">未检测到扫描设备</option>';
             logToConsole(`获取扫描仪失败: ${e.message}`, "error");
         }
     },
@@ -971,6 +983,7 @@ window.ScanService = {
             logToConsole("✔ 扫描历史已彻底清空", "success");
             this.loadScanList();
             document.getElementById("scan-empty-tip").style.display = "block";
+            setPreviewEmpty("scan-preview-container", true);
             const liveImg = document.getElementById("scan-live-img");
             if (liveImg) { liveImg.style.display = "none"; liveImg.src = ""; }
         } catch (e) {
@@ -981,6 +994,7 @@ window.ScanService = {
     viewScan: function(url) {
         const liveImg = document.getElementById("scan-live-img");
         document.getElementById("scan-empty-tip").style.display = "none";
+        setPreviewEmpty("scan-preview-container", false);
         liveImg.src = url;
         liveImg.style.display = "block";
     },
@@ -1057,7 +1071,7 @@ window.DashboardService = {
             printers.forEach(p => {
                 const opt = document.createElement("option");
                 opt.value = p.name;
-                opt.text = `${p.name} (${p.status || '就绪'})`;
+                opt.text = p.name;
                 if (p.name === defaultPrinter || p.is_default) {
                     opt.selected = true;
                 }
@@ -1072,7 +1086,9 @@ window.DashboardService = {
                 }
             });
 
-            const currentStatus = printers[0].status || "就绪";
+            this._printers = printers;
+            const selectedPrinter = printers.find(p => p.name === select.value) || printers[0];
+            const currentStatus = selectedPrinter.status || "就绪";
             if (statusTag) {
                 statusTag.className = `printer-status-badge ${currentStatus.includes("忙") ? 'badge-busy' : 'badge-idle'}`;
                 statusTag.innerText = `状态: ${currentStatus}`;
@@ -1103,6 +1119,13 @@ window.DashboardService = {
 
     onPrinterChange: function() {
         const p = document.getElementById("printer-select")?.value;
+        const found = (this._printers || []).find(x => x.name === p);
+        const statusTag = document.getElementById("printer-status-tag");
+        if (found && statusTag) {
+            const st = found.status || "就绪";
+            statusTag.className = `printer-status-badge ${st.includes("忙") ? 'badge-busy' : 'badge-idle'}`;
+            statusTag.innerText = `状态: ${st}`;
+        }
         logToConsole(`当前目标打印机切换为: ${p}`);
     },
 
@@ -1384,10 +1407,18 @@ window.MailService = {
             if (document.getElementById("mail-server")) document.getElementById("mail-server").value = cfg.server || "imap.qq.com";
             if (document.getElementById("mail-port")) document.getElementById("mail-port").value = cfg.port || 993;
             if (document.getElementById("mail-user")) document.getElementById("mail-user").value = cfg.user || "";
-            if (document.getElementById("mail-pwd")) document.getElementById("mail-pwd").value = cfg.password || "";
+            const pwdEl = document.getElementById("mail-pwd");
+            if (pwdEl) {
+                pwdEl.value = cfg.password || "";
+                if (cfg.password) pwdEl.placeholder = "已保存（圆点显示，不改直接保存）";
+            }
             if (document.getElementById("mail-keyword")) document.getElementById("mail-keyword").value = cfg.keyword || "";
             if (document.getElementById("mail-whitelist")) document.getElementById("mail-whitelist").value = cfg.whitelist || "";
-            if (document.getElementById("mail-pushplus-token")) document.getElementById("mail-pushplus-token").value = cfg.pushplus_token || "";
+            const tokenEl = document.getElementById("mail-pushplus-token");
+            if (tokenEl) {
+                tokenEl.value = cfg.pushplus_token || "";
+                if (cfg.pushplus_token) tokenEl.placeholder = "已保存（圆点显示；清空保存=删除，输入新值=更新）";
+            }
         } catch (e) {
             logToConsole(`读取邮箱配置异常: ${e.message}`, "error");
         }
